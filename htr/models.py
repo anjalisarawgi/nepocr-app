@@ -2,12 +2,15 @@ from django.db import models
 from django.contrib.auth.models import User
 import os
 from datetime import datetime
+from django.conf import settings
 
 
 
 def user_upload_path(instance, filename):
     timestamp = datetime.now().strftime('%Y%m%d%H%M%S%f')
     return os.path.join('uploads', timestamp, filename)
+
+
 
 class UploadedImage(models.Model):
     ## for tab / accordian locks
@@ -40,6 +43,9 @@ class UploadedImage(models.Model):
     ai_explanation = models.JSONField(default=dict, blank=True)
     ai_outputs = models.JSONField(default=dict, blank=True)
 
+    ocr_partial = models.JSONField(default=list, blank=True)
+
+
     @property
     def filename(self):
         return os.path.basename(self.original_image.name)
@@ -50,3 +56,24 @@ class UploadedImage(models.Model):
         return f"image{ext}"
     
 
+class Batch(models.Model):
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='batches')  # deleting the user deletes their batches
+    name = models.CharField(max_length=200)
+    documents = models.ManyToManyField(UploadedImage, related_name='batches', blank=True)  # one document can be in several batches
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-created_at']  # newest batch first in the sidebar
+
+    def __str__(self):
+        return self.name
+
+## for api keys
+class UserApiKeys(models.Model):
+    user = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='api_keys')
+    netways_key = models.CharField(max_length=500, blank=True)   # Qwen + GPT-OSS
+    gemini_key = models.CharField(max_length=500, blank=True)
+    netways_key_updated = models.DateTimeField(null=True, blank=True)
+    gemini_key_updated = models.DateTimeField(null=True, blank=True)
+    

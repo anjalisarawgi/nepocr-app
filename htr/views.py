@@ -36,6 +36,12 @@ from .utils.trie import load_trie, TrieNode
 import requests
 from paddleocr import TextDetection   # imported only when Paddle is used
 from .prompts import SUMMARY_PROMPT, EXPLAIN_PROMPT
+from .models import UploadedImage, Batch
+from django.db.models import Count
+from django.db.models import Count, Prefetch
+from django.utils.datastructures import MultiValueDict
+from importlib.metadata import version as pkg_version
+from django.utils import timezone
 
 
 ### path defined in the .env file
@@ -54,6 +60,7 @@ GEMINI_MODEL = os.environ.get('GEMINI_MODEL', 'gemini-2.5-flash')
 GPT_OSS_BASE_URL = (os.environ.get('GPT_OSS_BASE_URL') or 'https://api.ai.nws.netways.de/v1').rstrip('/')
 GPT_OSS_MODEL = os.environ.get('GPT_OSS_MODEL', 'openai/gpt-oss-20b')
 
+
 # every provider speaks the OpenAI /chat/completions format
 SUMMARY_PROVIDERS = {
     'qwen': {
@@ -63,6 +70,7 @@ SUMMARY_PROVIDERS = {
         'model': QWEN_MODEL,
         'extra': {'chat_template_kwargs': {'enable_thinking': False}},  # vLLM only
         'suffix': '\n/no_think',
+        'key_field': 'netways_key'
     },
     'gpt_oss': {
         'label': 'GPT-OSS',
@@ -71,6 +79,7 @@ SUMMARY_PROVIDERS = {
         'model': GPT_OSS_MODEL,
         'extra': {'reasoning_effort': 'low'},
         'suffix': '',
+        'key_field': 'netways_key'
     },
     'gemini': {
         'label': 'Gemini',
@@ -80,6 +89,7 @@ SUMMARY_PROVIDERS = {
         'extra': {},
         'suffix': '',
         'json_mode': True,
+        'key_field': 'gemini_key'
     },
 }
 
@@ -117,12 +127,78 @@ def parse_json_reply(content):
 
 
 
-def available_summary_providers():
-    return [{'id': k, 'label': v['label']}
-            for k, v in SUMMARY_PROVIDERS.items() if v['api_key'] and v['base_url']]
+from .models import UserApiKeys
+
+def available_summary_providers(user):
+    keys = UserApiKeys.objects.filter(user=user).first()
+    return [{
+        'id': k,
+        'label': v['label'],
+        'key_field': v['key_field'],
+        'has_key': bool(keys and getattr(keys, v['key_field'], '')),
+    } for k, v in SUMMARY_PROVIDERS.items() if v['base_url']]
+
+
+def get_provider(user, provider_id):
+    """The provider with this user's own key, or None if they haven't saved one."""
+    p = SUMMARY_PROVIDERS.get(provider_id)
+    keys = UserApiKeys.objects.filter(user=user).first()
+    key = getattr(keys, p['key_field'], '') if (p and keys) else ''
+    return {**p, 'api_key': key} if key else None
+
+
+# one row per key in the API keys window (Qwen and GPT-OSS share one key)
+API_KEY_ROWS = [
+    {'provider': 'qwen',   'field': 'netways_key', 'label': 'Qwen / GPT-OSS'},
+    {'provider': 'gemini', 'field': 'gemini_key',  'label': 'Gemini'},
+]
+
+def api_key_rows(user):
+    keys = UserApiKeys.objects.filter(user=user).first()
+    return [{
+        **r,
+        'has_key': bool(keys and getattr(keys, r['field'], '')),
+        'updated': getattr(keys, r['field'] + '_updated', None) if keys else None,
+    } for r in API_KEY_ROWS]
+
+
+@login_required
+def save_api_keys(request):
+    if request.method != 'POST':
+        return JsonResponse({'success': False})
+    provider = SUMMARY_PROVIDERS.get(request.POST.get('provider'))
+    key = request.POST.get('key', '').strip()
+    if not provider or not key:
+        return JsonResponse({'success': False, 'error': 'Paste a key first.'})
+    field = provider['key_field']
+    now = timezone.now()
+    keys, _ = UserApiKeys.objects.get_or_create(user=request.user)
+    setattr(keys, field, key)
+    setattr(keys, f'{field}_updated', now)
+    keys.save()
+    return JsonResponse({'success': True, 'saved_at': now.isoformat()})
+
+
+@login_required
+def delete_api_key(request):
+    if request.method != 'POST':
+        return JsonResponse({'success': False})
+    provider = SUMMARY_PROVIDERS.get(request.POST.get('provider'))
+    if not provider:
+        return JsonResponse({'success': False, 'error': 'Unknown provider.'})
+    field = provider['key_field']
+    keys = UserApiKeys.objects.filter(user=request.user).first()
+    if keys:
+        setattr(keys, field, '')
+        setattr(keys, f'{field}_updated', None)
+        keys.save()
+    return JsonResponse({'success': True})
+
+
 
 ### PaddleOCR (text box detection)
-PADDLE_DET_MODEL = os.environ.get('PADDLE_DET_MODEL', 'PP-OCRv5_server_det')
+# PADDLE_DET_MODEL = os.environ.get('PADDLE_DET_MODEL', 'PP-OCRv5_server_det')
+PADDLE_DET_MODEL = os.environ.get('PADDLE_DET_MODEL', 'PP-OCRv6_medium_det')
 PADDLE_MIN_SCORE = 0.5   # ignore weak detections
 
 
@@ -150,6 +226,131 @@ def segment_with_paddle(pil_image):
             })
     return lines
 
+
+
+@lru_cache(maxsize=1)
+def load_doc_preprocessor():
+    from paddleocr import DocPreprocessor   # PP-LCNet_x1_0_doc_ori + UVDoc
+    return DocPreprocessor(use_doc_orientation_classify=True, use_doc_unwarping=True)
+
+
+DOC_ORI_MIN_SCORE = 0.85   # only rotate when the model is at least 95% sure
+
+
+@lru_cache(maxsize=1)
+def load_doc_orientation():
+    from paddleocr import DocImgOrientationClassification
+    return DocImgOrientationClassification(model_name='PP-LCNet_x1_0_doc_ori')
+
+
+def paddle_page_cleanup(img_bgr, orient, unwarp):
+    """Turn the page upright and/or flatten it. Takes and returns a BGR image."""
+    if orient:
+        r = load_doc_orientation().predict(img_bgr)[0]
+        label, score = r['label_names'][0], float(r['scores'][0])
+        if label != '0' and score < DOC_ORI_MIN_SCORE:
+            print(f"[paddle-cleanup] model guessed {label}° but only {score:.2f} sure, not rotating")
+            orient = False
+        else:
+            print(f"[paddle-cleanup] rotating {label}° (score {score:.2f})")
+
+    if not (orient or unwarp):
+        return img_bgr
+    res = load_doc_preprocessor().predict(
+        img_bgr, use_doc_orientation_classify=orient, use_doc_unwarping=unwarp)[0]
+    return np.ascontiguousarray(res['output_img'])
+
+
+
+@lru_cache(maxsize=1)
+def load_textline_classifier():
+    from paddleocr import TextLineOrientationClassification
+    return TextLineOrientationClassification(model_name=TEXTLINE_ORI_MODEL)
+
+
+def fix_upside_down(crop):
+    """Rotate a line crop (PIL RGB) by 180° if Paddle thinks it is upside down."""
+    bgr = cv2.cvtColor(np.array(crop), cv2.COLOR_RGB2BGR)
+    res = load_textline_classifier().predict(bgr)[0]
+    if int(res['class_ids'][0]) == 1 and float(res['scores'][0]) >= TEXTLINE_FLIP_MIN_SCORE:
+        return crop.rotate(180), True
+    return crop, False
+
+### shared pipeline helpers (used by the single-document views AND batch OCR)
+
+DEFAULT_PREPROCESSING = {
+    'doc_orient': False, 'unwarp': False,
+    'gaussian': True, 'clahe': False, 'sauvola': False,
+    'kernel_size': 201, 'sigma': 201, 'clip_limit': 2.0, 'tile_size': 8,
+    'window_size': 25, 'k': 0.2,
+}
+
+
+def lock_document(image):
+    """Freeze the (possibly cropped) original as the starting image for preprocessing."""
+    image.original_image.open()
+    image.locked_image.save(image.filename, image.original_image, save=False)
+
+
+def apply_filters(img, s):
+    """Run the selected preprocessing filters on a BGR image."""
+    img = paddle_page_cleanup(img, s.get('doc_orient'), s.get('unwarp'))  
+    if s.get('gaussian'):
+        k = int(s['kernel_size']) | 1                      # kernel must be odd
+        image_float = img.astype(np.float32)
+        background = cv2.GaussianBlur(image_float, (k, k), sigmaX=s['sigma'])
+        normalized = np.clip(image_float / background * 255, 0, 255).astype(np.uint8)
+        img = cv2.GaussianBlur(normalized, (3, 3), 0)
+
+    if s.get('clahe'):
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        clahe = cv2.createCLAHE(clipLimit=s['clip_limit'], tileGridSize=(s['tile_size'], s['tile_size']))
+        img = cv2.cvtColor(clahe.apply(gray), cv2.COLOR_GRAY2BGR)
+
+    if s.get('sauvola'):
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        thresh = threshold_sauvola(gray, window_size=int(s['window_size']) | 1, k=s['k'])
+        binary = (gray > thresh).astype(np.uint8) * 255
+        img = cv2.cvtColor(binary, cv2.COLOR_GRAY2BGR)
+
+    return img
+
+
+def preprocess_document(image, settings):
+    """Apply filters to the locked image and store the result in `processed`."""
+    image.locked_image.open()
+    img = cv2.imdecode(np.frombuffer(image.locked_image.read(), np.uint8), cv2.IMREAD_COLOR)
+    img = apply_filters(img, settings)
+    _, buffer = cv2.imencode('.jpg', img)
+    image.preprocessing_settings = settings
+    image.processed.save(image.filename, ContentFile(buffer.tobytes()), save=False)
+
+
+def load_page(image):
+    """The image that segmentation and OCR work on: processed if it exists, else locked."""
+    source_field = image.processed if image.processed else image.locked_image
+    source_field.open()
+    return Image.open(io.BytesIO(source_field.read())).convert('RGB')
+
+
+@lru_cache(maxsize=1)
+def load_kraken_model():
+    # loaded once instead of on every click (matters a lot for batches)
+    return vgsl.TorchVGSLModel.load_model(KRAKEN_MODEL_PATH)
+
+
+def segment_page(pil_image, engine='kraken'):
+    if engine == 'paddle':
+        print(f"[paddle] model={PADDLE_DET_MODEL} "
+              f"paddleocr={pkg_version('paddleocr')} "
+              f"paddlepaddle={pkg_version('paddlepaddle')}")
+        lines = segment_with_paddle(pil_image)
+        print(f"[paddle] found {len(lines)} lines")
+        for line in lines:
+            line['source'] = 'paddle'
+        return lines
+    result = blla.segment(pil_image, model=load_kraken_model())
+    return [{'polygon': l.boundary, 'baseline': l.baseline, 'source': 'kraken'} for l in result.lines]
 
 ### user login and logout
 def login_view(request):
@@ -234,15 +435,36 @@ def get_matched_words(trie, text, min_len):
 ##### upload image
 @login_required
 def upload_image(request, pk = None):
+    form = ImageUploadForm()
+
     if request.method == 'POST':
-        form = ImageUploadForm(request.POST, request.FILES) # POST contains the form fields eg text, checkboxes adn FILES contains the uploaded files
-        if form.is_valid(): # checks if valid, and if not, go to else and if yes, save it to the database and redirect to the preprocess page
-            instance = form.save(commit=False)  # create an instance of the UploadedImage model but dont save it to the database yet
-            instance.user = request.user
-            instance.save()
-            return redirect('view_image', pk=instance.pk)  
-    else:
-        form = ImageUploadForm() # GET: someone just visited the page -- show empty form 
+        files = request.FILES.getlist('original_image')   # every selected file, not just the first
+        created = []
+
+        # run each file through the form on its own, so the usual validation still applies
+        for f in files:
+            one = ImageUploadForm(request.POST, MultiValueDict({'original_image': [f]}))
+            if one.is_valid():
+                instance = one.save(commit=False)
+                instance.user = request.user
+                instance.save()
+                created.append(instance)
+            else:
+                form = one   # keep a failed form so its errors can be shown
+
+        if created:
+            return redirect('view_image', pk=created[0].pk)   # open the first uploaded page
+
+
+    # if request.method == 'POST':
+    #     form = ImageUploadForm(request.POST, request.FILES) # POST contains the form fields eg text, checkboxes adn FILES contains the uploaded files
+    #     if form.is_valid(): # checks if valid, and if not, go to else and if yes, save it to the database and redirect to the preprocess page
+    #         instance = form.save(commit=False)  # create an instance of the UploadedImage model but dont save it to the database yet
+    #         instance.user = request.user
+    #         instance.save()
+    #         return redirect('view_image', pk=instance.pk)  
+    # else:
+    #     form = ImageUploadForm() # GET: someone just visited the page -- show empty form 
 
     ## show the old files::
     documents = UploadedImage.objects.filter(user = request.user).order_by('-uploaded_at')
@@ -259,9 +481,18 @@ def upload_image(request, pk = None):
                 pred['matched_words_json'] = json.dumps(
                     pred.get('matched_words', []), ensure_ascii=False
                 )
+    batches = (
+        Batch.objects.filter(user=request.user)
+        .annotate(doc_count=Count('documents'))
+        .prefetch_related(Prefetch('documents', queryset=UploadedImage.objects.order_by('-uploaded_at')))
+    )
+
     return render(request, 'htr/main_page.html', {
         'form': form, 'documents': documents, 'selected_doc': selected_doc,
-        'summary_providers': available_summary_providers(),
+        'summary_providers': available_summary_providers(request.user),
+        'api_key_rows': api_key_rows(request.user),
+        'batches': batches,
+            
     })
 
     
@@ -308,87 +539,63 @@ def reset_image(request, pk):
 def advance_to_preprocessing(request, pk):
     if request.method == 'POST':
         image = get_object_or_404(UploadedImage, pk=pk, user=request.user)
-        image.original_image.open()
-        image.locked_image.save(image.filename, image.original_image, save=False)
+        lock_document(image)
         image.status = 'preprocessed'
         image.save()
         return JsonResponse({'success': True})
     return JsonResponse({'success': False})
 
-
 @login_required
 def apply_preprocessing(request, pk):
-    if request.method == "POST":
-        image = get_object_or_404(UploadedImage, pk=pk, user=request.user)
+    if request.method != "POST":
+        return JsonResponse({'success': False})
 
-        gaussian_on = request.POST.get('gaussian') == 'true'
-        clahe_on = request.POST.get('clahe') == 'true'
-        sauvola_on = request.POST.get('sauvola') == 'true'
-        # opening_on = request.POST.get('opening') == 'true'
+    image = get_object_or_404(UploadedImage, pk=pk, user=request.user)
 
-        if not any([gaussian_on, clahe_on, sauvola_on]):
-            image.processed.delete(save=True)
-            image.preprocessing_settings = {}
-            image.processed.delete(save=True)
-            return JsonResponse({'success': True, 'new_url': image.locked_image.url})
+    settings = {
+        'doc_orient': request.POST.get('doc_orient') == 'true',
+        'unwarp': request.POST.get('unwarp') == 'true',
+        'gaussian': request.POST.get('gaussian') == 'true',
+        'clahe': request.POST.get('clahe') == 'true',
+        'sauvola': request.POST.get('sauvola') == 'true',
+        'kernel_size': int(request.POST.get('kernel_size', 201)) | 1,
+        'sigma': int(request.POST.get('sigma', 201)),
+        'clip_limit': float(request.POST.get('clip_limit', 2.0)),
+        'tile_size': int(request.POST.get('tile_size', 8)),
+        'window_size': int(request.POST.get('window_size', 25)) | 1,
+        'k': float(request.POST.get('k', 0.2)),
+    }
 
-        kernel_size = int(request.POST.get('kernel_size', 201))
-        sigma = int(request.POST.get('sigma', 201))
-        clip_limit = float(request.POST.get('clip_limit', 2.0))
-        tile_size = int(request.POST.get('tile_size', 8))
-        window_size = int(request.POST.get('window_size', 25))
-        k = float(request.POST.get('k', 0.2))
+    # rotating / flattening changes the page shape → old lines no longer fit
+    prev = image.preprocessing_settings or {}
+    shape_changed = (bool(prev.get('doc_orient')) != settings['doc_orient']
+                     or bool(prev.get('unwarp')) != settings['unwarp'])
+    lines_cleared = False
+    if shape_changed and image.line_coordinates:
+        image.line_coordinates = []
+        if image.ocr_predictions:
+            image.ocr_stale = True
+        lines_cleared = True
 
-        if kernel_size % 2 == 0:
-            kernel_size += 1
-        if window_size % 2 == 0:
-            window_size += 1
+    # nothing ticked → back to the plain locked image
+    if not any([settings['doc_orient'], settings['unwarp'],
+                settings['gaussian'], settings['clahe'], settings['sauvola']]):
+        image.preprocessing_settings = {}
+        if image.processed:
+            image.processed.delete(save=False)
+        image.save()
+        return JsonResponse({'success': True, 'new_url': image.locked_image.url,
+                             'lines_cleared': lines_cleared})
 
-        image.locked_image.open()
-        file_bytes = np.frombuffer(image.locked_image.read(), np.uint8)
-        img = cv2.imdecode(file_bytes, cv2.IMREAD_COLOR)
+    try:
+        preprocess_document(image, settings)
+    except Exception as e:
+        import traceback; traceback.print_exc()
+        return JsonResponse({'success': False, 'error': f'Preprocessing failed: {e}'})
 
-        if gaussian_on:
-            image_float = img.astype(np.float32)
-            background = cv2.GaussianBlur(image_float, (kernel_size, kernel_size), sigmaX=sigma)
-            normalized = np.clip(image_float / background * 255, 0, 255).astype(np.uint8)
-            img = cv2.GaussianBlur(normalized, (3, 3), 0)
-
-        if clahe_on:
-            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-            clahe = cv2.createCLAHE(clipLimit=clip_limit, tileGridSize=(tile_size, tile_size))
-            equalized = clahe.apply(gray)
-            img = cv2.cvtColor(equalized, cv2.COLOR_GRAY2BGR)
-
-        if sauvola_on:
-            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-            thresh = threshold_sauvola(gray, window_size=window_size, k=k)
-            binary = (gray > thresh).astype(np.uint8) * 255
-            img = cv2.cvtColor(binary, cv2.COLOR_GRAY2BGR)
-
-
-        success, buffer = cv2.imencode('.jpg', img)
-        content = ContentFile(buffer.tobytes())
-        
-
-        image.preprocessing_settings = {
-            'gaussian': gaussian_on,
-            'clahe': clahe_on,
-            'sauvola': sauvola_on,
-            'kernel_size': kernel_size,
-            'sigma': sigma,
-            'clip_limit': clip_limit,
-            'tile_size': tile_size,
-            'window_size': window_size,
-            'k': k,
-        }
-        
-        image.processed.save(image.filename, content, save=True)
-
-        return JsonResponse({'success': True, 'new_url': image.processed.url})
-
-    return JsonResponse({'success': False})
-
+    image.save()
+    return JsonResponse({'success': True, 'new_url': image.processed.url,
+                         'lines_cleared': lines_cleared})
 
 
 
@@ -408,45 +615,32 @@ def advance_to_segmentation(request, pk):
 #### segmentation
 @login_required
 def run_segmentation(request, pk):
-    if request.method == 'POST':
-        image = get_object_or_404(UploadedImage, pk=pk, user=request.user)
-        source_field = image.processed if image.processed else image.locked_image
-        source_field.open()
-        pil_image = Image.open(io.BytesIO(source_field.read())).convert('RGB')
+    if request.method != 'POST':
+        return JsonResponse({'success': False})
 
+    image = get_object_or_404(UploadedImage, pk=pk, user=request.user)
+    pil_image = load_page(image)
+    engine = request.POST.get('engine', 'kraken')
 
-        engine = request.POST.get('engine', 'kraken')
+    try:
+        lines = segment_page(pil_image, engine)
+    except ImportError:
+        return JsonResponse({'success': False, 'error': 'PaddleOCR is not installed on the server.'})
+    except Exception as e:
+        import traceback; traceback.print_exc()
+        return JsonResponse({'success': False, 'error': f'Segmentation failed: {e}'})
 
-        if engine == 'paddle':
-            try:
-                lines = segment_with_paddle(pil_image)
-                for line in lines:
-                    line['source'] = 'paddle'
-            except ImportError:
-                return JsonResponse({'success': False, 'error': 'PaddleOCR is not installed on the server.'})
-            except Exception as e:
-                import traceback; traceback.print_exc()   # full error still printed in the terminal
-                return JsonResponse({'success': False, 'error': f'PaddleOCR failed: {e}'})
-        else:
-            model = vgsl.TorchVGSLModel.load_model(KRAKEN_MODEL_PATH)
-            result = blla.segment(pil_image, model=model)
-            lines = [{'polygon': line.boundary, 'baseline': line.baseline, 'source': 'kraken'}
-                     for line in result.lines]
+    image.line_coordinates = lines
+    if image.ocr_predictions:
+        image.ocr_stale = True
+    image.save()
 
-        
-        image.line_coordinates = lines
-        if image.ocr_predictions:
-            image.ocr_stale = True
-        image.save()
-
-        return JsonResponse({
-            'success': True,
-            'lines': lines,
-            'page_width': pil_image.width,
-            'page_height': pil_image.height,
-        })
-
-    return JsonResponse({'success': False})
+    return JsonResponse({
+        'success': True,
+        'lines': lines,
+        'page_width': pil_image.width,
+        'page_height': pil_image.height,
+    })
 
 
 
@@ -611,95 +805,208 @@ def predict_line_with_confidence(pil_crop, topk=3):
 
 
 
+### OCR helpers
+def is_vertical_line(line):
+    baseline = line.get('baseline', [])
+    if len(baseline) < 2:
+        polygon = line.get('polygon', [])
+        if len(polygon) < 2:
+            return False
+        xs = [p[0] for p in polygon]
+        ys = [p[1] for p in polygon]
+        return (max(ys) - min(ys)) > (max(xs) - min(xs))
+    x1, y1 = baseline[0]
+    x2, y2 = baseline[-1]
+    return abs(y2 - y1) > abs(x2 - x1)
+
+
+def line_sort_key(line):
+    polygon = line.get('polygon', [])
+    xs = [p[0] for p in polygon] if polygon else [0]
+    ys = [p[1] for p in polygon] if polygon else [0]
+    if is_vertical_line(line):
+        return (1, min(xs), min(ys))
+    return (0, round(min(ys) / Y_TOLERANCE), min(xs))
+
+
+def ocr_page(image, pil_image, start=0, end=None):
+    """Transcribe the page's lines in reading order (or only lines start..end of that order)."""
+    trie = load_trie_cached()
+    lines = image.line_coordinates or []
+    sorted_lines = sorted(enumerate(lines), key=lambda item: line_sort_key(item[1]))[start:end]
+
+    predictions = []
+    for original_idx, line in sorted_lines:
+        polygon = line.get('polygon', [])
+        if len(polygon) < 3:
+            continue
+
+        pts = [(int(p[0]), int(p[1])) for p in polygon]
+        mask = Image.new('L', pil_image.size, 0)
+        ImageDraw.Draw(mask).polygon(pts, outline=1, fill=255)
+        seg_img = Image.new('RGB', pil_image.size, (255, 255, 255))
+        seg_img.paste(pil_image, mask=mask)
+
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        crop = seg_img.crop((
+            max(0, min(xs)), max(0, min(ys)),
+            min(pil_image.width, max(xs)), min(pil_image.height, max(ys)),
+        ))
+
+        text, html, line_conf, char_conf = predict_line_with_confidence(crop)
+        matched_words = get_matched_words(trie, text, min_len=TRIE_MIN_LEN)
+
+        predictions.append({
+            'line_index': original_idx, 'text': text, 'html': html,
+            'confidence': round(line_conf, 4), 'char_conf': char_conf,
+            'matched_words': matched_words,
+            'matched_words_json': json.dumps(matched_words, ensure_ascii=False),
+        })
+    return predictions
+
+
+def save_ocr_results(image, predictions):
+    image.ocr_predictions = predictions
+    image.ocr_stale = False
+    image.ai_summary = ''
+    image.ai_explanation = {}
+    image.ai_outputs = {}
+
+
+def ocr_chunk(image, start):
+    """OCR the next OCR_CHUNK lines of a page (in reading order), starting at `start`.
+    Results are collected in image.ocr_partial; after the last chunk they replace the
+    page's transcription. Returns (done, total, finished)."""
+    total = len(image.line_coordinates or [])
+    end = min(start + OCR_CHUNK, total)
+
+    part = image.ocr_partial if isinstance(image.ocr_partial, dict) else {}
+    if start == 0:
+        part = {'next': 0, 'preds': []}
+    elif part.get('next') != start:
+        # another run (e.g. a stopped one) wrote to this page in between
+        raise ValueError('This page was changed by another run. Please run OCR again.')
+
+    part['preds'] = part.get('preds', []) + ocr_page(image, load_page(image), start, end)
+    part['next'] = end
+
+    finished = end >= total
+    if finished:
+        save_ocr_results(image, part['preds'])
+        image.status = 'ocr_done'
+        part = {}
+    image.ocr_partial = part
+    image.save()
+    return end, total, finished
+
 @login_required
 def run_ocr(request, pk):
-    if request.method == 'POST':
-        trie = load_trie_cached()
-        image = get_object_or_404(UploadedImage, pk=pk, user=request.user)
-
-        source_field = image.processed if image.processed else image.locked_image
-        source_field.open()
-        pil_image = Image.open(io.BytesIO(source_field.read())).convert('RGB')
-
-        lines = image.line_coordinates or []
-
-        def is_vertical_line(line):
-            baseline = line.get('baseline', [])
-            if len(baseline) < 2:
-                polygon = line.get('polygon', [])
-                if len(polygon) < 2:
-                    return False
-                xs = [p[0] for p in polygon]
-                ys = [p[1] for p in polygon]
-                width = max(xs) - min(xs)
-                height = max(ys) - min(ys)
-                return height > width
-
-            x1, y1 = baseline[0]
-            x2, y2 = baseline[-1]
-            dx = abs(x2 - x1)
-            dy = abs(y2 - y1)
-            return dy > dx
+    if request.method != 'POST':
+        return JsonResponse({'success': False})
+    image = get_object_or_404(UploadedImage, pk=pk, user=request.user)
+    predictions = ocr_page(image, load_page(image))
+    save_ocr_results(image, predictions)
+    image.save()
+    return JsonResponse({'success': True, 'predictions': predictions})
 
 
-        def line_sort_key(line):
-            polygon = line.get('polygon', [])
-            xs = [p[0] for p in polygon] if polygon else [0]
-            ys = [p[1] for p in polygon] if polygon else [0]
-            min_x = min(xs)
-            min_y = min(ys)
+@login_required
+def run_ocr_step(request, pk):
+    """Single-page OCR, a few lines per request so the page can show progress."""
+    if request.method != 'POST':
+        return JsonResponse({'success': False})
 
-            if is_vertical_line(line):
-                return (1, min_x, min_y)
-            else:
-                row_bucket = round(min_y / Y_TOLERANCE)
-                return (0, row_bucket, min_x)
+    image = get_object_or_404(UploadedImage, pk=pk, user=request.user)
+    if not image.line_coordinates:
+        return JsonResponse({'success': False,
+                             'error': 'There are no lines to transcribe. Go back to segmentation first.'})
 
-        indexed_lines = list(enumerate(lines))
-        sorted_indexed_lines = sorted(indexed_lines, key=lambda item: line_sort_key(item[1]))
+    try:
+        start = max(0, int(json.loads(request.body or '{}').get('start', 0)))
+    except (ValueError, TypeError, AttributeError):
+        start = 0
 
-        predictions = []
+    try:
+        done, total, finished = ocr_chunk(image, start)
+    except ValueError as e:
+        return JsonResponse({'success': False, 'error': str(e)})
+    except Exception as e:
+        import traceback; traceback.print_exc()
+        return JsonResponse({'success': False, 'error': f'OCR failed: {e}'})
 
-        for original_idx, line in sorted_indexed_lines:
-            polygon = line.get('polygon', [])
-            if len(polygon) < 3:
-                continue
-
-            pts = [(int(p[0]), int(p[1])) for p in polygon]
-            mask = Image.new('L', pil_image.size, 0)
-            ImageDraw.Draw(mask).polygon(pts, outline=1, fill=255)
-
-            seg_img = Image.new('RGB', pil_image.size, (255, 255, 255))
-            seg_img.paste(pil_image, mask=mask)
-
-            xs = [p[0] for p in pts]
-            ys = [p[1] for p in pts]
-            crop_box = (
-                max(0, min(xs)), max(0, min(ys)),
-                min(pil_image.width, max(xs)), min(pil_image.height, max(ys)),
-            )
-            crop = seg_img.crop(crop_box)
-
-            text, html, line_conf, char_conf = predict_line_with_confidence(crop)
-            matched_words = get_matched_words(trie, text, min_len=TRIE_MIN_LEN)
-            print(f"Line: {text[:30]}... → matches: {matched_words}")
-
-            predictions.append({'line_index': original_idx, 'text': text, 'html': html, 'confidence': round(line_conf, 4), 'char_conf': char_conf, 'matched_words': matched_words, 'matched_words_json': json.dumps(matched_words, ensure_ascii=False), })
-            
-        image.ocr_predictions = predictions
-        image.ocr_stale = False
-        image.ai_summary = ''
-        image.ai_explanation = {}
-        image.ai_outputs = {}
-        image.save()
-
-        return JsonResponse({'success': True, 'predictions': predictions})
-
-    return JsonResponse({'success': False})
+    data = {'success': True, 'done': done, 'total': total, 'finished': finished}
+    if finished:
+        data['predictions'] = image.ocr_predictions   # same data the old Run OCR returned
+    return JsonResponse(data)
 
 
+OCR_CHUNK = 1   # lines per request: smaller = smoother progress, larger = a bit faster overall
 
 
+@login_required
+def batch_step(request, batch_id, doc_id):
+    """Run ONE step for one page of a batch: 'prepare', 'segment' or 'ocr'."""
+    if request.method != 'POST':
+        return JsonResponse({'success': False})
+
+    batch = get_object_or_404(Batch, pk=batch_id, user=request.user)
+    image = get_object_or_404(batch.documents, pk=doc_id, user=request.user)
+
+    try:
+        opts = json.loads(request.body or '{}')
+    except ValueError:
+        opts = {}
+    step = opts.get('step')
+
+    try:
+        # 1. lock + preprocess pages that are still at "uploaded"
+        if step == 'prepare':
+            if (opts.get('skip_done', True) and not opts.get('redetect')
+                    and image.ocr_predictions and not image.ocr_stale):
+                return JsonResponse({'success': True, 'skipped': True})
+            did = False
+            if image.status == 'uploaded' or not image.locked_image:
+                lock_document(image)
+                if opts.get('preprocess', True):
+                    preprocess_document(image, DEFAULT_PREPROCESSING)
+                image.status = 'preprocessed'
+                image.save()
+                did = True
+            return JsonResponse({'success': True, 'skipped': False, 'did': did})
+
+        # 2. detect lines, unless the page already has (possibly hand-corrected) lines
+        if step == 'segment':
+            did = False
+            if opts.get('redetect') or not image.line_coordinates:
+                image.line_coordinates = segment_page(load_page(image), opts.get('engine', 'kraken'))
+                if image.ocr_predictions:
+                    image.ocr_stale = True
+                image.status = 'segmented'
+                image.save()
+                did = True
+            total = len(image.line_coordinates or [])
+            if not total:
+                return JsonResponse({'success': False, 'error': 'No text lines were found on this page.'})
+            return JsonResponse({'success': True, 'did': did, 'total': total})
+
+        # 3. OCR a few lines; the results are collected in ocr_partial until the page is finished
+        # 3. OCR a few lines; the page's transcription is only replaced after the last chunk
+        if step == 'ocr':
+            start = max(0, int(opts.get('start', 0)))
+            done, total, finished = ocr_chunk(image, start)
+            return JsonResponse({
+                'success': True, 'done': done, 'total': total, 'finished': finished,
+                'lines': len(image.ocr_predictions) if finished else None,
+            })
+
+    except ImportError:
+        return JsonResponse({'success': False, 'error': 'PaddleOCR is not installed on the server.'})
+    except Exception as e:
+        import traceback; traceback.print_exc()
+        return JsonResponse({'success': False, 'error': str(e)[:200]})
+
+    return JsonResponse({'success': False, 'error': 'Unknown step.'})
 
 # @lru_cache(maxsize=1)
 # def load_beta_calibrator():
@@ -810,9 +1117,9 @@ def summarize_transcription(request, pk):
     image = get_object_or_404(UploadedImage, pk=pk, user=request.user)
 
     provider_id = request.POST.get('provider', 'qwen')
-    provider = SUMMARY_PROVIDERS.get(provider_id)
-    if not provider or not provider['api_key'] or not provider['base_url']:
-        return JsonResponse({'success': False, 'error': f'{provider_id} is not configured on the server.'})
+    provider = get_provider(request.user, provider_id)
+    if not provider:
+        return JsonResponse({'success': False, 'error': 'Add your API key first (click API key).'})
 
     lines = [p.get('text', '').strip() for p in (image.ocr_predictions or [])]
     lines = [l for l in lines if l]
@@ -844,6 +1151,10 @@ def summarize_transcription(request, pk):
         return JsonResponse({'success': False, 'error': f"{provider['label']} service error: {e}"})
     except (KeyError, IndexError, ValueError):
         return JsonResponse({'success': False, 'error': f"Unexpected answer from {provider['label']}."})
+    except Exception as e:
+        import traceback; traceback.print_exc()
+        return JsonResponse({'success': False, 'error': f"{provider['label']} failed: {e}"})
+
 
     summary = re.sub(r'<think>.*?(</think>|$)', '', content, flags=re.S).strip()
     summary = re.sub(r'\*\*(.+?)\*\*', r'\1', summary)          # drop **bold** markers
@@ -882,9 +1193,9 @@ def explain_transcription(request, pk):
     image = get_object_or_404(UploadedImage, pk=pk, user=request.user)
 
     provider_id = request.POST.get('provider', 'qwen')
-    provider = SUMMARY_PROVIDERS.get(provider_id)
-    if not provider or not provider['api_key'] or not provider['base_url']:
-        return JsonResponse({'success': False, 'error': f'{provider_id} is not configured on the server.'})
+    provider = get_provider(request.user, provider_id)
+    if not provider:
+        return JsonResponse({'success': False, 'error': 'Add your API key at the bottom of the sidebar first.'})
 
     preds = image.ocr_predictions or []
     if not any(p.get('text', '').strip() for p in preds):
@@ -902,6 +1213,9 @@ def explain_transcription(request, pk):
         return JsonResponse({'success': False, 'error': f"{provider['label']} service error: {e}"})
     except (KeyError, IndexError, ValueError):
         return JsonResponse({'success': False, 'error': f"Unexpected answer from {provider['label']}."})
+    except Exception as e:
+        import traceback; traceback.print_exc()
+        return JsonResponse({'success': False, 'error': f"{provider['label']} failed: {e}"})
 
     try:
         raw_segments = parse_json_reply(content)['segments']
@@ -945,3 +1259,44 @@ def explain_transcription(request, pk):
     image.save()
 
     return JsonResponse({'success': True, 'segments': segments, 'provider': provider_id})
+
+
+
+@login_required
+def create_batch(request):
+    if request.method != 'POST':
+        return JsonResponse({'success': False})
+
+    try:
+        data = json.loads(request.body)
+    except ValueError:
+        return JsonResponse({'success': False, 'error': 'Invalid request.'})
+
+    name = (data.get('name') or '').strip()
+    ids = data.get('document_ids') or []
+
+    if not name:
+        return JsonResponse({'success': False, 'error': 'Please give the batch a name.'})
+
+    # only the user's own documents can go into a batch
+    docs = UploadedImage.objects.filter(user=request.user, pk__in=ids)
+    if not docs.exists():
+        return JsonResponse({'success': False, 'error': 'Select at least one document.'})
+
+    batch = Batch.objects.create(user=request.user, name=name[:200])
+    batch.documents.set(docs)
+
+    return JsonResponse({
+        'success': True,
+        'batch': {'id': batch.id, 'name': batch.name, 'count': docs.count()},
+    })
+
+
+@login_required
+def delete_batch(request, batch_id):
+    """Delete a batch. The documents in it are NOT deleted, only the grouping."""
+    if request.method != 'POST':
+        return JsonResponse({'success': False})
+    batch = get_object_or_404(Batch, pk=batch_id, user=request.user)
+    batch.delete()
+    return JsonResponse({'success': True})

@@ -1,18 +1,602 @@
 // upload button
-// click - file picker opens
-document.getElementById('upload-trigger').addEventListener('click', () => {
-  document.querySelector('#upload-form input[type="file"]').click();
-})
+const uploadInput = document.querySelector('#upload-form input[type="file"]');
+const uploadTrigger = document.getElementById('upload-trigger');
 
+// click → file picker opens (you can now select several files)
+uploadTrigger.addEventListener('click', () => uploadInput.click());
 
-// continued: wait for the user to pick the file
-// finds upload-form in html 
-// submits the form to Django and Django saves the file (based on views)
-// note: when submitting - it goes to urls which calls the upload_image function and then goes to the url essentially by callin git
-document.querySelector('#upload-form input[type="file"]').addEventListener('change', () => {
+// after picking: show progress on the button, then send all files to Django
+uploadInput.addEventListener('change', () => {
+  const n = uploadInput.files.length;
+  if (!n) return;
+  uploadTrigger.disabled = true;
+  uploadTrigger.textContent = n === 1 ? 'Uploading…' : `Uploading ${n} files…`;
   document.getElementById('upload-form').submit();
-})
+});
 
+///////////////////////////// sidebar tabs: Documents / Batches /////////////////////////////
+const sidebarEl = document.querySelector('.sidebar');
+const sidebarTabs = document.getElementById('sidebar-tabs');
+
+function setSidebarPane(pane) {
+  sidebarEl.dataset.pane = pane;   // CSS uses this to show the right button at the bottom
+  sidebarTabs.querySelectorAll('.sidebar-tab').forEach((tab) => {
+    const on = tab.dataset.pane === pane;
+    tab.classList.toggle('active', on);
+    tab.setAttribute('aria-selected', on ? 'true' : 'false');
+  });
+  document.querySelectorAll('.sidebar-pane').forEach((p) => { p.hidden = p.dataset.pane !== pane; });
+  try { localStorage.setItem('sidebarPane', pane); } catch (e) {}
+}
+
+if (sidebarEl && sidebarTabs) {
+  let savedPane = 'docs';
+  try { savedPane = localStorage.getItem('sidebarPane') || 'docs'; } catch (e) {}
+  setSidebarPane(savedPane);
+
+  sidebarTabs.addEventListener('click', (e) => {
+    const tab = e.target.closest('.sidebar-tab');
+    if (tab) setSidebarPane(tab.dataset.pane);
+  });
+}
+
+
+///////////////////////////// batches /////////////////////////////
+const batchModal = document.getElementById('batch-modal-backdrop');
+if (batchModal) {
+  const batchNameInput = document.getElementById('batch-name-input');
+  const batchSearchInput = document.getElementById('batch-search-input');
+  const batchSelectAll = document.getElementById('batch-select-all');
+  const batchCount = document.getElementById('batch-selected-count');
+  const batchCreateBtn = document.getElementById('batch-create-btn');
+  const batchError = document.getElementById('batch-error');
+  const batchHint = document.getElementById('batch-footer-hint');
+
+  let nameTouched = false;   // once the user types a name, stop suggesting one
+  let creating = false;
+
+  const batchItems = () => [...batchModal.querySelectorAll('.batch-doc-item')];
+  const batchBoxes = () => [...batchModal.querySelectorAll('.batch-doc-checkbox')];
+  const checkedNames = () => batchItems()
+    .filter((i) => i.querySelector('.batch-doc-checkbox').checked)
+    .map((i) => i.querySelector('.doc-name').textContent.trim().replace(/\.[^.]+$/, ''));
+
+  // "DNA_16_00000684" + "DNA_16_00000161" → "DNA_16"
+  function suggestName() {
+    const names = checkedNames();
+    if (!names.length) return '';
+    if (names.length === 1) return names[0];
+    let prefix = names[0];
+    for (const n of names) {
+      while (!n.startsWith(prefix)) prefix = prefix.slice(0, -1);
+    }
+    prefix = prefix.replace(/[_\-.\s]*0*$/, '').replace(/[_\-.\s]+$/, '');
+    if (prefix.length >= 2) return prefix;
+    return 'Batch · ' + new Date().toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
+  }
+
+  // keep the counter, "select all", suggested name, hint and button in sync
+  function updateBatchState() {
+    const checked = batchBoxes().filter((b) => b.checked).length;
+    batchCount.textContent = `${checked} selected`;
+
+    const visible = batchItems().filter((i) => !i.hidden).map((i) => i.querySelector('.batch-doc-checkbox'));
+    const allOn = visible.length > 0 && visible.every((b) => b.checked);
+    batchSelectAll.checked = allOn;
+    batchSelectAll.indeterminate = !allOn && visible.some((b) => b.checked);
+    batchItems().forEach((i) => i.classList.toggle('checked', i.querySelector('.batch-doc-checkbox').checked));
+
+    const suggestion = suggestName();
+    batchNameInput.placeholder = suggestion || 'e.g. Letters 1820–1830';
+    const hasName = !!(batchNameInput.value.trim() || suggestion);
+
+    batchHint.textContent = checked === 0 ? 'Select at least one page'
+      : !hasName ? 'Give the batch a name' : '';
+
+    if (!creating) {
+      batchCreateBtn.disabled = checked === 0 || !hasName;
+      batchCreateBtn.textContent = checked
+        ? `Create batch · ${checked} page${checked === 1 ? '' : 's'}`
+        : 'Create batch';
+    }
+  }
+
+  function openBatchModal() {
+    nameTouched = false;
+    batchNameInput.value = '';
+    batchSearchInput.value = '';
+    batchBoxes().forEach((b) => { b.checked = false; });
+    batchItems().forEach((i) => { i.hidden = false; });
+    batchError.hidden = true;
+    batchModal.style.display = 'flex';
+    updateBatchState();
+    batchSearchInput.focus();   // start with picking pages, not the name
+  }
+
+  function closeBatchModal() {
+    batchModal.style.display = 'none';
+  }
+
+  document.getElementById('new-batch-btn')?.addEventListener('click', openBatchModal);
+
+  batchModal.addEventListener('click', (e) => {
+    if (e.target === batchModal || e.target.closest('.batch-cancel')) closeBatchModal();
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && batchModal.style.display === 'flex') closeBatchModal();
+  });
+
+  batchModal.addEventListener('change', (e) => {
+    if (e.target.classList.contains('batch-doc-checkbox')) updateBatchState();
+  });
+
+  // select all only affects the documents currently shown by the search
+  batchSelectAll.addEventListener('change', () => {
+    batchItems().filter((i) => !i.hidden).forEach((i) => {
+      i.querySelector('.batch-doc-checkbox').checked = batchSelectAll.checked;
+    });
+    updateBatchState();
+  });
+
+  // typing a name keeps it; clearing the box brings the suggestion back
+  batchNameInput.addEventListener('input', () => {
+    nameTouched = batchNameInput.value.trim() !== '';
+    updateBatchState();
+  });
+  batchNameInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !batchCreateBtn.disabled) batchCreateBtn.click();
+  });
+
+  batchSearchInput.addEventListener('input', () => {
+    const q = batchSearchInput.value.trim().toLowerCase();
+    batchItems().forEach((i) => { i.hidden = q !== '' && !i.dataset.name.includes(q); });
+    updateBatchState();
+  });
+
+  batchCreateBtn.addEventListener('click', () => {
+    const ids = batchBoxes().filter((b) => b.checked).map((b) => parseInt(b.value));
+    creating = true;
+    batchCreateBtn.disabled = true;
+    batchCreateBtn.textContent = 'Creating…';
+    batchError.hidden = true;
+
+    fetch('/batch/create/', {
+      method: 'POST',
+      headers: { 'X-CSRFToken': getCookie('csrftoken'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: batchNameInput.value.trim() || suggestName(), document_ids: ids }),
+    })
+      .then((res) => res.json())
+      .then((data) => {
+        if (data.success) {
+          location.reload();
+        } else {
+          batchError.textContent = data.error || 'Could not create the batch.';
+          batchError.hidden = false;
+        }
+      })
+      .catch(() => {
+        batchError.textContent = 'Could not reach the server.';
+        batchError.hidden = false;
+      })
+      .finally(() => {
+        creating = false;
+        updateBatchState();
+      });
+  });
+}
+
+///////////////////////////// open / close a batch in the sidebar /////////////////////////////
+let openBatches = [];
+try { openBatches = JSON.parse(localStorage.getItem('openBatches') || '[]'); } catch (e) {}
+
+document.querySelectorAll('.batch-group').forEach((group) => {
+  const id = group.dataset.batchId;
+  const btn = group.querySelector('.batch-item');
+
+  function setOpen(open) {
+    group.classList.toggle('open', open);
+    btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  }
+
+  // open if it was open before, or if the document on screen is in this batch
+  setOpen(openBatches.includes(id) || !!group.querySelector('.batch-doc.active'));
+
+  btn.addEventListener('click', () => {
+    const open = !group.classList.contains('open');
+    setOpen(open);
+    openBatches = open
+      ? [...new Set([...openBatches, id])]
+      : openBatches.filter((x) => x !== id);
+    try { localStorage.setItem('openBatches', JSON.stringify(openBatches)); } catch (e) {}
+  });
+});
+
+
+///////////////////////////// delete a batch (its documents are kept) /////////////////////////////
+document.querySelectorAll('.batch-delete-btn').forEach((btn) => {
+  btn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const group = btn.closest('.batch-group');
+    const id = group.dataset.batchId;
+    const name = group.dataset.batchName;
+
+    if (!confirm(`Delete the batch "${name}"?\n\nThe documents in it will NOT be deleted.`)) return;
+
+    btn.disabled = true;
+    fetch(`/batch/${id}/delete/`, {
+      method: 'POST',
+      headers: { 'X-CSRFToken': getCookie('csrftoken') },
+    })
+      .then((res) => res.json())
+      .then((data) => {
+        if (!data.success) throw new Error('Could not delete the batch.');
+
+        group.remove();
+
+        // forget its open/closed state
+        openBatches = openBatches.filter((x) => x !== id);
+        try { localStorage.setItem('openBatches', JSON.stringify(openBatches)); } catch (err) {}
+
+        // update the count on the Batches tab
+        const list = document.querySelector('.batch-list');
+        const left = list.querySelectorAll('.batch-group').length;
+        const badge = document.querySelector('.sidebar-tab[data-pane="batches"] .sidebar-count');
+        if (badge) badge.textContent = left;
+
+        // last one gone → show the empty message
+        if (left === 0) {
+          const empty = document.createElement('p');
+          empty.className = 'sidebar-empty';
+          empty.innerHTML = 'No batches yet.<br>Group documents to run OCR on many pages at once.';
+          list.appendChild(empty);
+        }
+      })
+      .catch((err) => {
+        alert(err.message === 'Could not delete the batch.' ? err.message : 'Could not reach the server.');
+        btn.disabled = false;
+      });
+  });
+});
+
+///////////////////////////// batch OCR /////////////////////////////
+const batchRunModal = document.getElementById('batch-run-backdrop');
+if (batchRunModal) {
+  const runList = document.getElementById('batch-run-list');
+  const runTitle = document.getElementById('batch-run-title');
+  const runStartBtn = document.getElementById('batch-run-start');
+  const runCancelBtn = document.getElementById('batch-run-cancel');
+  const runOptions = document.getElementById('batch-run-options');
+  const runProgress = document.getElementById('batch-progress');
+  const runFill = document.getElementById('batch-progress-fill');
+  const runText = document.getElementById('batch-progress-text');
+  const runCurrent = document.getElementById('batch-current');
+  const runCurrentName = document.getElementById('batch-current-name');
+  const runSteps = document.getElementById('batch-steps');
+  const runLinesFill = document.getElementById('batch-lines-fill');
+  const runLinesText = document.getElementById('batch-lines-text');
+  const runSelectAll = document.getElementById('batch-run-select-all');
+  const runCount = document.getElementById('batch-run-count');
+  const redetectWarn = document.getElementById('batch-redetect-warn');
+  const redoWarn = document.getElementById('batch-redo-warn');
+
+  const DEFAULT_OPTS = { engine: 'kraken', lines: 'keep', ocr: 'skip' };
+  let runOpts = { ...DEFAULT_OPTS };
+
+  let runBatchId = null;
+  let runDocs = [];          // every page of the batch: { id, row, box }
+  let runQueue = [];         // only the ticked pages, used while running
+  let running = false;
+  let stopRequested = false;
+  let finished = false;
+  let runFailed = 0;
+  let abortCtrl = null;
+
+  const STATE_LABELS = {
+    waiting: 'Waiting', running: 'Running…', done: 'Done',
+    skipped: 'Skipped', error: 'Failed', stopped: 'Not run', excluded: 'Not selected',
+  };
+
+  function setRowState(row, state, label) {
+    row.dataset.state = state;
+    row.querySelector('.batch-run-state').textContent = label || STATE_LABELS[state];
+  }
+
+  // ---- progress display ----
+  function setOverall(pagesDone, pageFraction = 0) {
+    const n = runQueue.length || 1;
+    runFill.style.width = `${Math.min(100, ((pagesDone + pageFraction) / n) * 100)}%`;
+    runText.textContent = `${pagesDone} / ${runQueue.length}` + (runFailed ? ` · ${runFailed} failed` : '');
+  }
+
+  function setLines(done, total) {
+    runLinesFill.style.width = total ? `${(done / total) * 100}%` : '0%';
+    runLinesText.textContent = total ? `${done} / ${total}` : '–';
+  }
+
+  function setStep(step, state) {
+    const li = runSteps.querySelector(`[data-step="${step}"]`);
+    if (!li) return;
+    li.dataset.state = state;
+    li.title = state === 'kept' ? 'Already done earlier, kept as it was' : '';
+  }
+
+  function resetSteps() {
+    runSteps.querySelectorAll('li').forEach((li) => { li.dataset.state = 'pending'; li.title = ''; });
+    setLines(0, 0);
+  }
+
+  // ---- options (one toggle per question) ----
+  function setOpt(name, value) {
+    runOpts[name] = value;
+    runOptions.querySelectorAll(`.batch-opt-toggle[data-opt="${name}"] .ba-btn`).forEach((b) => {
+      b.classList.toggle('active', b.dataset.value === value);
+    });
+
+    // new lines always need a new transcription, so lock that choice
+    if (name === 'lines') {
+      const redetect = value === 'redetect';
+      if (redetect) setOpt('ocr', 'redo');
+      runOptions.querySelector('.batch-opt-toggle[data-opt="ocr"]').classList.toggle('disabled', redetect);
+    }
+    redetectWarn.hidden = runOpts.lines !== 'redetect';
+    redoWarn.hidden = runOpts.ocr !== 'redo';
+  }
+
+  runOptions.addEventListener('click', (e) => {
+    const btn = e.target.closest('.batch-opt-toggle .ba-btn');
+    if (!btn || running) return;
+    const toggle = btn.closest('.batch-opt-toggle');
+    if (toggle.classList.contains('disabled')) return;
+    setOpt(toggle.dataset.opt, btn.dataset.value);
+  });
+
+  // ---- which pages to run ----
+  function updateRunSelection() {
+    const total = runDocs.length;
+    const n = runDocs.filter((d) => d.box.checked).length;
+    runCount.textContent = `${n} of ${total} page${total === 1 ? '' : 's'} selected`;
+    runSelectAll.checked = total > 0 && n === total;
+    runSelectAll.indeterminate = n > 0 && n < total;
+    runDocs.forEach((d) => d.row.classList.toggle('checked', d.box.checked));
+    runStartBtn.disabled = n === 0;
+    runStartBtn.textContent = n === total ? 'Start OCR' : `Start OCR on ${n} page${n === 1 ? '' : 's'}`;
+  }
+
+  runSelectAll.addEventListener('change', () => {
+    runDocs.forEach((d) => { d.box.checked = runSelectAll.checked; });
+    updateRunSelection();
+  });
+  runList.addEventListener('change', (e) => {
+    if (e.target.classList.contains('batch-run-checkbox')) updateRunSelection();
+  });
+
+  // ---- open the window with the batch's pages ----
+  function openBatchRun(group) {
+    runBatchId = group.dataset.batchId;
+    runTitle.textContent = `Run OCR · ${group.dataset.batchName}`;
+    runList.innerHTML = '';
+    runDocs = [];
+    runQueue = [];
+
+    group.querySelectorAll('.batch-doc').forEach((a) => {
+      const row = document.createElement('label');
+      row.className = 'batch-doc-item batch-run-row';
+
+      const box = document.createElement('input');
+      box.type = 'checkbox';
+      box.className = 'batch-run-checkbox';
+      box.checked = true;
+
+      const img = document.createElement('img');
+      img.className = 'batch-doc-thumb';
+      img.src = a.querySelector('img').src;
+      img.alt = '';
+
+      const text = document.createElement('span');
+      text.className = 'doc-text';
+      const name = document.createElement('span');
+      name.className = 'doc-name';
+      name.textContent = a.querySelector('.doc-name').textContent;
+      const detail = document.createElement('span');
+      detail.className = 'doc-updated batch-run-detail';
+      detail.textContent = a.dataset.statusLabel || '';
+      text.append(name, detail);
+
+      const state = document.createElement('span');
+      state.className = 'batch-run-state';
+
+      row.append(box, img, text, state);
+      runList.appendChild(row);
+      setRowState(row, 'waiting');
+      runDocs.push({ id: a.dataset.docId, row, box });
+    });
+
+    Object.entries(DEFAULT_OPTS).forEach(([k, v]) => setOpt(k, v));
+
+    running = false;
+    stopRequested = false;
+    finished = false;
+    runFailed = 0;
+    runOptions.hidden = false;
+    runProgress.hidden = true;
+    runCurrent.hidden = true;
+    runStartBtn.hidden = false;
+    runCancelBtn.disabled = false;
+    runCancelBtn.textContent = 'Cancel';
+    updateRunSelection();
+    batchRunModal.style.display = 'flex';
+  }
+
+  document.querySelectorAll('.batch-run-btn').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openBatchRun(btn.closest('.batch-group'));
+    });
+  });
+
+  function stoppedError() {
+    const err = new Error('Stopped');
+    err.stopped = true;
+    return err;
+  }
+  function checkStop() {
+    if (stopRequested) throw stoppedError();
+  }
+
+  // ---- one step request; throws with a readable message on any failure ----
+  async function callStep(docId, body) {
+    checkStop();
+    abortCtrl = new AbortController();
+    let res;
+    try {
+      res = await fetch(`/batch/${runBatchId}/step/${docId}/`, {
+        method: 'POST',
+        headers: { 'X-CSRFToken': getCookie('csrftoken'), 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: abortCtrl.signal,
+      });
+    } catch (e) {
+      if (e.name === 'AbortError') throw stoppedError();
+      throw new Error('Could not reach the server.');
+    } finally {
+      abortCtrl = null;
+    }
+    let data;
+    try { data = await res.json(); } catch (e) { throw new Error(`Server error (${res.status}).`); }
+    if (!data.success) throw new Error(data.error || 'Something went wrong.');
+    return data;
+  }
+
+  // ---- all steps for one page ----
+  async function processDoc(doc, options, pagesDone) {
+    const detail = doc.row.querySelector('.batch-run-detail');
+
+    setStep('prepare', 'active');
+    detail.textContent = 'Preprocessing…';
+    const prep = await callStep(doc.id, { step: 'prepare', ...options });
+    if (prep.skipped) return { skipped: true };
+    setStep('prepare', prep.did ? 'done' : 'kept');
+    setOverall(pagesDone, 0.1);
+
+    setStep('segment', 'active');
+    detail.textContent = 'Detecting lines…';
+    const seg = await callStep(doc.id, { step: 'segment', engine: options.engine, redetect: options.redetect });
+    setStep('segment', seg.did ? 'done' : 'kept');
+    setLines(0, seg.total);
+    setOverall(pagesDone, 0.25);
+
+    setStep('ocr', 'active');
+    let start = 0;
+    let ocr;
+    do {
+      detail.textContent = `Transcribing… ${start} / ${seg.total} lines`;
+      ocr = await callStep(doc.id, { step: 'ocr', start });
+      start = ocr.done;
+      setLines(ocr.done, ocr.total);
+      setRowState(doc.row, 'running', `${ocr.done} / ${ocr.total}`);
+      setOverall(pagesDone, 0.25 + 0.75 * (ocr.done / ocr.total));
+    } while (!ocr.finished);
+    setStep('ocr', 'done');
+
+    return { skipped: false, lines: ocr.lines };
+  }
+
+  // ---- the whole batch, page after page ----
+  async function startBatchRun() {
+    runQueue = runDocs.filter((d) => d.box.checked);
+    if (!runQueue.length) return;
+
+    running = true;
+    stopRequested = false;
+    runFailed = 0;
+    runOptions.hidden = true;
+    runProgress.hidden = false;
+    runStartBtn.hidden = true;
+    runCancelBtn.textContent = 'Stop';
+
+    runDocs.forEach((d) => {
+      d.box.disabled = true;
+      if (!d.box.checked) setRowState(d.row, 'excluded');
+    });
+
+    const options = {
+      engine: runOpts.engine,
+      preprocess: true,
+      redetect: runOpts.lines === 'redetect',
+      skip_done: runOpts.ocr === 'skip',
+    };
+
+    let count = 0;
+    setOverall(0);
+
+    for (const doc of runQueue) {
+      if (stopRequested) { setRowState(doc.row, 'stopped'); continue; }
+
+      setRowState(doc.row, 'running');
+      doc.row.scrollIntoView({ block: 'nearest' });
+      runCurrent.hidden = false;
+      runCurrentName.textContent = doc.row.querySelector('.doc-name').textContent;
+      resetSteps();
+      const detail = doc.row.querySelector('.batch-run-detail');
+
+      try {
+        const result = await processDoc(doc, options, count);
+        if (result.skipped) {
+          setRowState(doc.row, 'skipped');
+          detail.textContent = 'Already transcribed';
+        } else {
+          setRowState(doc.row, 'done');
+          detail.textContent = `${result.lines} line${result.lines === 1 ? '' : 's'} transcribed`;
+        }
+      } catch (err) {
+        if (err.stopped) {
+          setRowState(doc.row, 'stopped', 'Stopped');
+          detail.textContent = 'Stopped. Earlier transcription (if any) kept';
+          runSteps.querySelectorAll('li[data-state="active"]').forEach((li) => { li.dataset.state = 'pending'; });
+          continue;
+        }
+        runFailed++;
+        setRowState(doc.row, 'error');
+        detail.textContent = err.message;
+        runSteps.querySelectorAll('li[data-state="active"]').forEach((li) => { li.dataset.state = 'failed'; });
+      }
+
+      count++;
+      setOverall(count);
+    }
+
+    running = false;
+    finished = true;
+    runCurrent.hidden = true;
+    runCancelBtn.disabled = false;
+    runCancelBtn.textContent = 'Close';
+  }
+
+  runStartBtn.addEventListener('click', startBatchRun);
+
+  function closeBatchRun() {
+    if (running) {
+      stopRequested = true;
+      if (abortCtrl) abortCtrl.abort();
+      runCancelBtn.textContent = 'Stopping…';
+      runCancelBtn.disabled = true;
+      return;
+    }
+    batchRunModal.style.display = 'none';
+    if (finished) location.reload();
+  }
+
+  runCancelBtn.addEventListener('click', closeBatchRun);
+  document.getElementById('batch-run-close').addEventListener('click', closeBatchRun);
+  batchRunModal.addEventListener('click', (e) => {
+    if (e.target === batchRunModal && !running) closeBatchRun();
+  });
+
+  window.addEventListener('beforeunload', (e) => {
+    if (running) { e.preventDefault(); e.returnValue = ''; }
+  });
+}
 /////////////////////////////////////////////////////////////////////////////
 
 
@@ -686,6 +1270,8 @@ afterBtn.addEventListener('click', () => setMode('after'));
 ///////////////////////////////// DATA PREPROCESSING: /////////////////////////////////
 const gaussianCheckbox = document.getElementById('gaussian-checkbox');
 const sauvolaCheckbox = document.getElementById('sauvola-checkbox');
+const docOrientCheckbox = document.getElementById('doc-orient-checkbox');
+const unwarpCheckbox = document.getElementById('unwarp-checkbox');
 
 const kernelSlider = document.getElementById('kernel-slider');
 const sigmaSlider = document.getElementById('sigma-slider');
@@ -710,13 +1296,14 @@ const clipRow = document.getElementById('clip-slider-row');
 const tileRow = document.getElementById('tile-slider-row');
 
 function runPreprocessing() {
-  document.getElementById('processing-overlay').style.display = 'flex'; // show the sponner 
+  document.getElementById('processing-overlay').style.display = 'flex';
 
-  const formData = new FormData(); // to send to django -- collects all current checkboxes and slider values 
+  const formData = new FormData();
+  formData.append('doc_orient', docOrientCheckbox?.checked ? 'true' : 'false');
+  formData.append('unwarp', unwarpCheckbox?.checked ? 'true' : 'false');
   formData.append('gaussian', gaussianCheckbox.checked ? 'true' : 'false');
   formData.append('clahe', clahecheckbox.checked ? 'true' : 'false');
   formData.append('sauvola', sauvolaCheckbox.checked ? 'true' : 'false');
-  // formData.append('opening', openingCheckbox.checked ? 'true' : 'false');
 
   formData.append('kernel_size', kernelSlider.value);
   formData.append('sigma', sigmaSlider.value);
@@ -724,26 +1311,31 @@ function runPreprocessing() {
   formData.append('tile_size', tileSlider.value);
   formData.append('window_size', windowSlider.value);
   formData.append('k', kSlider.value / 100);
-  // formData.append('opening_size', openingSlider.value);
 
-  // sending to django which will run the actual image processing in python
   fetch(`/preprocess/${currentDocId}/`, {
     method: 'POST',
     headers: { 'X-CSRFToken': getCookie('csrftoken') },
     body: formData,
   })
     .then((res) => res.json())
-    .then((data) => { // handle the response (cleaned data) from django
+    .then((data) => {
       if (data.success) {
         afterUrl = data.new_url + '?t=' + Date.now();
         beforeAfterToggle.style.display = 'flex';
         setMode('after');
+        if (data.lines_cleared) {
+          alert('The page shape changed, so the old line segmentation was removed. Please run segmentation again.');
+        }
+      } else {
+        alert(data.error || 'Preprocessing failed.');
       }
     })
+    .catch(() => alert('Could not reach the server.'))
     .finally(() => {
-      document.getElementById('processing-overlay').style.display = 'none';// then hide the spinner 
+      document.getElementById('processing-overlay').style.display = 'none';
     });
 }
+
 
 // wait 3ms after slider has been changed before sending it to django -- otherwise the slider would send hundreds of requests per second to django
 let sliderDebounce;
@@ -774,6 +1366,13 @@ clahecheckbox.addEventListener('change', () => {
   clipRow.style.display = clahecheckbox.checked ? 'flex' : 'none';
   tileRow.style.display = clahecheckbox.checked ? 'flex' : 'none';
   runPreprocessing();
+});
+
+[docOrientCheckbox, unwarpCheckbox].filter(Boolean).forEach((cb) => {
+  cb.addEventListener('change', () => {
+    cb.closest('.option-card').classList.toggle('checked', cb.checked);
+    runPreprocessing();
+  });
 });
 
 
@@ -1699,90 +2298,119 @@ confidenceCheckbox.addEventListener('change', () => {
 });
 applyConfidenceVisibility();
 
+// build the transcription rows from the server's predictions
+function renderOcrResults(predictions) {
+  const resultsDiv = document.getElementById('ocr-results');
+  resultsDiv.innerHTML = '';
 
-// run ocr button - 
-document.getElementById('run-ocr-btn').addEventListener('click', () => {
-  document.getElementById('processing-overlay').style.display = 'flex';
+  predictions.forEach((pred, i) => {
+    const row = document.createElement('div');
+    row.className = 'ocr-line-result';
+    row.dataset.lineIndex = pred.line_index;
+    row.dataset.confidence = pred.confidence ?? '';
+    row.dataset.charConf = JSON.stringify(pred.char_conf || []);
+    row.dataset.matchedWords = JSON.stringify(pred.matched_words || []);
 
-  fetch(`/run-ocr/${currentDocId}/`, {
-    method: 'POST',
-    headers: { 'X-CSRFToken': getCookie('csrftoken') },
-  })
-    .then((res) => res.json())
-    .then((data) => {
-      if (data.success) {
-        const resultsDiv = document.getElementById('ocr-results');
-        resultsDiv.innerHTML = '';
-        data.predictions.forEach((pred, i) => {
-          const row = document.createElement('div');
-          row.className = 'ocr-line-result';
-          row.dataset.lineIndex = pred.line_index;
-          row.dataset.confidence = pred.confidence ?? '';
-          row.dataset.charConf = JSON.stringify(pred.char_conf || []);
-        
-          const numberSpan = document.createElement('span');
-          numberSpan.className = 'ocr-line-number';
-          numberSpan.textContent = i + 1;
-        
-          const textSpan = document.createElement('span');
-          textSpan.className = 'ocr-line-text';
-          textSpan.dataset.html = pred.html;
-          textSpan.dataset.plain = pred.text;
-          textSpan.dataset.original = pred.text;
-          renderLineText(textSpan);
-        
-          // matched words chips
-          row.dataset.matchedWords = JSON.stringify(pred.matched_words || []);
+    const numberSpan = document.createElement('span');
+    numberSpan.className = 'ocr-line-number';
+    numberSpan.textContent = i + 1;
 
-          const dictBtn = document.createElement('button');
-          dictBtn.type = 'button';
-          dictBtn.className = 'ocr-line-dict-btn';
-          dictBtn.title = 'Show matched words';
-          dictBtn.innerHTML = `
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/>
-              <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/>
-            </svg>`;
-          
-          if (!pred.matched_words || pred.matched_words.length === 0) {
-            dictBtn.style.display = 'none';
-          }
-        
-          const editBtn = document.createElement('button');
-          editBtn.type = 'button';
-          editBtn.className = 'ocr-line-edit-btn';
-          editBtn.title = 'Edit this line';
-          editBtn.innerHTML = `
-            <svg class="icon-edit" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M12 20h9"/>
-              <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/>
-            </svg>
-            <svg class="icon-save" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display:none;">
-              <polyline points="20 6 9 17 4 12"/>
-            </svg>`;
-        
-          row.appendChild(numberSpan);
-          row.appendChild(textSpan);
-          row.appendChild(dictBtn); 
-          row.appendChild(editBtn);
-          resultsDiv.appendChild(row);
-          applyLineConfidence(row);
+    const textSpan = document.createElement('span');
+    textSpan.className = 'ocr-line-text';
+    textSpan.dataset.html = pred.html;
+    textSpan.dataset.plain = pred.text;
+    textSpan.dataset.original = pred.text;
+    renderLineText(textSpan);
+
+    const dictBtn = document.createElement('button');
+    dictBtn.type = 'button';
+    dictBtn.className = 'ocr-line-dict-btn';
+    dictBtn.title = 'Show matched words';
+    dictBtn.innerHTML = `
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/>
+        <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/>
+      </svg>`;
+    if (!pred.matched_words || pred.matched_words.length === 0) dictBtn.style.display = 'none';
+
+    const editBtn = document.createElement('button');
+    editBtn.type = 'button';
+    editBtn.className = 'ocr-line-edit-btn';
+    editBtn.title = 'Edit this line';
+    editBtn.innerHTML = `
+      <svg class="icon-edit" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M12 20h9"/>
+        <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/>
+      </svg>
+      <svg class="icon-save" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display:none;">
+        <polyline points="20 6 9 17 4 12"/>
+      </svg>`;
+
+    row.append(numberSpan, textSpan, dictBtn, editBtn);
+    resultsDiv.appendChild(row);
+    applyLineConfidence(row);
+  });
+
+  document.getElementById('ocr-results-panel').style.display = 'flex';
+  layoutWorkspace();
+  document.getElementById('ocr-stale-warning').style.display = 'none';
+  const intro = document.getElementById('ocr-intro');
+  if (intro) intro.style.display = 'none';
+
+  aiOutputs = {};          // AI results belonged to the old transcription
+  renderAiOutputs();
+}
+
+
+// run OCR button: a few lines per request, with a progress bar on the image
+const runOcrBtn = document.getElementById('run-ocr-btn');
+runOcrBtn.addEventListener('click', async () => {
+  const overlay = document.getElementById('processing-overlay');
+  const overlayText = document.getElementById('processing-text');
+  const progress = document.getElementById('processing-progress');
+  const fill = document.getElementById('processing-fill');
+  const count = document.getElementById('processing-count');
+
+  runOcrBtn.disabled = true;
+  overlay.style.display = 'flex';
+  overlayText.textContent = 'Transcribing lines…';
+  progress.hidden = false;
+  fill.style.width = '0%';
+  count.textContent = 'Starting…';
+
+  // const startedAt = Date.now();
+  let start = 0;
+  let data;
+
+  try {
+    do {
+      let res;
+      try {
+        res = await fetch(`/run-ocr-step/${currentDocId}/`, {
+          method: 'POST',
+          headers: { 'X-CSRFToken': getCookie('csrftoken'), 'Content-Type': 'application/json' },
+          body: JSON.stringify({ start }),
         });
-
-        
-        document.getElementById('ocr-results-panel').style.display = 'flex';
-        layoutWorkspace();
-        document.getElementById('ocr-stale-warning').style.display = 'none';
-        const intro = document.getElementById('ocr-intro');
-        if (intro) intro.style.display = 'none';
-
-        aiOutputs = {};      
-        renderAiOutputs();
+      } catch (e) {
+        throw new Error('Could not reach the server.');
       }
-    })
-    .finally(() => {
-      document.getElementById('processing-overlay').style.display = 'none';
-    });
+      try { data = await res.json(); } catch (e) { throw new Error(`Server error (${res.status}).`); }
+      if (!data.success) throw new Error(data.error || 'OCR failed.');
+
+      start = data.done;
+      fill.style.width = `${data.total ? (data.done / data.total) * 100 : 100}%`;
+      count.textContent = `${data.done} / ${data.total} lines`;
+    } while (!data.finished);
+
+    renderOcrResults(data.predictions);
+  } catch (err) {
+    alert(err.message);
+  } finally {
+    overlay.style.display = 'none';
+    overlayText.textContent = 'Processing...';   // other steps reuse the overlay
+    progress.hidden = true;
+    runOcrBtn.disabled = false;
+  }
 });
 
 // back button
@@ -2021,6 +2649,8 @@ const STEP_INFO = {
       <p> All three methods are optional. You can apply none, one, or several.<p>
 
       <ol class="info-steps">
+      <li><strong>Auto-rotate page</strong>: Turns sideways or upside-down pages upright. Safe to leave on.</li>
+      <li><strong>Flatten curved page</strong>: Straightens bent pages in phone photos. On flat scans it can slightly warp the page, so only use it when the page is visibly curved.</li>
       <li><strong>Gaussian normalization</strong>: It estimates the background texture, and then removes it from the image. It works very well for images which have dark shadows and the text is hard to read. Most recommended.</li>
       <li><strong>Sauvola binarization</strong>: It converts the image to black and white, and is effective for areas with dark shadows and stains, but can damage faded text areas, and reduce model accuracy. Please use carefully.</li>
       <li><strong>CLAHE lighting correction</strong>: It balances lighting across the page by balancing contrast (locally), and can thereby help improve the text readability. It is useful when one part of the page is very light, and the other part is very dark.</li>
@@ -2501,12 +3131,35 @@ const explainBtn = document.getElementById('ai-explain-btn');
 const explainList = document.getElementById('ai-explain-list');
 const explainNote = document.getElementById('ai-explain-note');
 const explainEmpty = document.getElementById('ai-explain-empty');
+// ---- only models with a saved API key are offered ----
+const aiNoKeys = document.getElementById('ai-no-keys');
+
+function readyProviders() {
+  return [...(providerToggle?.querySelectorAll('.ba-btn') || [])].filter((b) => b.dataset.hasKey === '1');
+}
+
+function refreshProviders() {
+  if (!providerToggle) return;
+  providerToggle.querySelectorAll('.ba-btn').forEach((b) => { b.hidden = b.dataset.hasKey !== '1'; });
+
+  const ready = readyProviders();
+  const none = ready.length === 0;
+  providerToggle.hidden = ready.length === 0;   // one model → nothing to choose
+  if (aiNoKeys) aiNoKeys.hidden = !none;
+  if (aiSummaryBtn) aiSummaryBtn.hidden = none;
+  if (explainBtn) explainBtn.hidden = none;
+
+  // the selected model lost / never had a key → switch to one that works
+  if (!none && !ready.some((b) => b.dataset.provider === summaryProvider)) {
+    setSummaryProvider(ready[0].dataset.provider);
+  }
+}
 
 // saved results per model: { qwen: { summary, explanation: { segments } }, gemini: {...} }
 let aiOutputs = {};
 try { aiOutputs = JSON.parse(document.getElementById('ai-outputs-data')?.textContent || '{}') || {}; } catch (e) {}
 
-let summaryProvider = singleProvider ? singleProvider.value : 'qwen';
+let summaryProvider = 'qwen';
 let summaryBusy = false;
 let explainBusy = false;
 
@@ -2610,12 +3263,39 @@ function focusExplainItem(lineIndex) {
   item.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
 }
 
+
+// pull "HTR Noise Rating: 6/10 (reason…)" out of a summary
+function splitNoise(summary) {
+  const m = summary.match(/HTR\s*Noise\s*Rating\s*[:：]?\s*(\d+(?:\.\d+)?)\s*\/\s*10/i);
+  if (!m) return { text: summary, score: null, reason: '' };
+  const reason = summary.slice(m.index + m[0].length).trim().replace(/^\(|\)$/g, '').trim();
+  return { text: summary.slice(0, m.index).trim(), score: Number(m[1]), reason };
+}
+
+// badge next to "Model Transcription": selected model first, otherwise any model that has a score
+// badge next to "Model Transcription": Gemini's score only
+function updateNoiseBadge() {
+  const badge = document.getElementById('noise-badge');
+  if (!badge) return;
+  const out = aiOutputs.gemini || {};
+  const n = splitNoise(out.summary || '');
+  if (n.score == null) { badge.hidden = true; return; }
+
+  const level = n.score <= 3 ? 'low' : n.score <= 6 ? 'mid' : 'high';
+  badge.className = `noise-badge ${level}${out.summary_stale ? ' stale' : ''}`;
+  badge.innerHTML = `HTR noise <strong>${n.score}/10</strong><span class="noise-src">· Gemini</span>`;
+  badge.title = (n.reason ? n.reason + '\n\n' : '')
+    + 'Estimated by Gemini from the transcription (0 = clean, 10 = very noisy).'
+    + (out.summary_stale ? '\nThe transcription was edited since then.' : '');
+  badge.hidden = false;
+}
+
 // ---- show the selected model's results (or an empty state) ----
 function renderAiOutputs() {
   const out = aiOutputs[summaryProvider] || {};
   const label = providerLabel(summaryProvider);
 
-  const summary = out.summary || '';
+  const summary = summaryProvider === 'gemini' ? splitNoise(out.summary || '').text : (out.summary || '');
   if (aiSummaryText) { aiSummaryText.textContent = summary; aiSummaryText.hidden = !summary; }
   if (aiSummaryNote) {
     aiSummaryNote.hidden = !summary;
@@ -2624,8 +3304,16 @@ function renderAiOutputs() {
       : `Generated by ${label} from the transcription. It may contain mistakes.`;
     aiSummaryNote.classList.toggle('is-stale', !!out.summary_stale);   // NEW
   }
-  if (aiSummaryEmpty) aiSummaryEmpty.textContent = `No summary from ${label} yet. Click Summarize to create one.`;
+  const noKeys = readyProviders().length === 0;
+  if (aiSummaryEmpty) aiSummaryEmpty.textContent = noKeys
+    ? 'Add an API key to get an AI summary.'
+    : `No summary from ${label} yet. Click Summarize to create one.`;
+
   if (aiSummaryBtn && !summaryBusy) aiSummaryBtn.textContent = summary ? 'Regenerate' : 'Summarize';
+
+  if (explainEmpty) explainEmpty.textContent = noKeys
+    ? 'Add an API key to get a line-by-line reading.'
+    : `No line-by-line reading from ${label} yet. Click Explain to create one.`;
 
   const segments = (out.explanation && out.explanation.segments) || [];
   renderExplanation(segments);
@@ -2636,8 +3324,10 @@ function renderAiOutputs() {
       : `Generated by ${label} from the transcription. Check it against the original.`;
     explainNote.classList.toggle('is-stale', !!out.explanation_stale);   // NEW
   }
-  if (explainEmpty) explainEmpty.textContent = `No line-by-line reading from ${label} yet. Click Explain to create one.`;
   if (explainBtn && !explainBusy) explainBtn.textContent = segments.length ? 'Regenerate' : 'Explain';
+
+  
+  updateNoiseBadge();
 }
 
 function setSummaryProvider(id) {
@@ -2654,7 +3344,7 @@ function setSummaryProvider(id) {
 function runAi(kind) {
   const isSummary = kind === 'summary';
   const btn = isSummary ? aiSummaryBtn : explainBtn;
-  const provider = summaryProvider;   // remembered, in case the user switches while waiting
+  const provider = summaryProvider;
 
   if (isSummary) summaryBusy = true; else explainBusy = true;
   btn.disabled = true;
@@ -2668,7 +3358,10 @@ function runAi(kind) {
     headers: { 'X-CSRFToken': getCookie('csrftoken') },
     body,
   })
-    .then((res) => res.json())
+    .then(async (res) => {
+      try { return await res.json(); }
+      catch { throw new Error(`Server error ${res.status}. Check the Django terminal.`); }
+    })
     .then((data) => {
       if (!data.success) {
         alert(data.error || 'The model returned an empty answer.');
@@ -2679,14 +3372,13 @@ function runAi(kind) {
       else { out.explanation = { segments: data.segments || [] }; out.explanation_stale = false; }
       setSummaryCollapsed(false);
     })
-    .catch(() => alert('Could not reach the server.'))
+    .catch((err) => alert(err.message || 'Could not reach the server.'))
     .finally(() => {
       if (isSummary) summaryBusy = false; else explainBusy = false;
       btn.disabled = false;
       renderAiOutputs();
     });
 }
-
 // ---- init ----
 setSummaryCollapsed(true);  
 
@@ -2706,20 +3398,21 @@ if (aiTabs) {
 }
 
 if (providerToggle) {
-  let saved = null;
-  try { saved = localStorage.getItem('summaryProvider'); } catch (e) {}
-  const first = providerToggle.querySelector('.ba-btn');
-  if (!(saved && providerToggle.querySelector(`.ba-btn[data-provider="${saved}"]`))) {
-    saved = first ? first.dataset.provider : summaryProvider;
-  }
   providerToggle.addEventListener('click', (e) => {
     const btn = e.target.closest('.ba-btn');
     if (btn) setSummaryProvider(btn.dataset.provider);
   });
-  setSummaryProvider(saved);
+
+  let saved = null;
+  try { saved = localStorage.getItem('summaryProvider'); } catch (e) {}
+  const ready = readyProviders();
+  const pick = ready.find((b) => b.dataset.provider === saved) || ready[0] || providerToggle.querySelector('.ba-btn');
+  if (pick) setSummaryProvider(pick.dataset.provider);
+  refreshProviders();
 } else {
   renderAiOutputs();
 }
+
 
 aiSummaryBtn?.addEventListener('click', () => runAi('summary'));
 explainBtn?.addEventListener('click', () => runAi('explain'));
@@ -2760,3 +3453,113 @@ if (aiResizeHandle && aiSummaryBox) {
     try { localStorage.removeItem('aiDrawerWidth'); } catch (e) {}
   });
 }
+
+///////////////////////////// API keys window (opened from the nav) /////////////////////////////
+const apiKeysModal = document.getElementById('api-keys-backdrop');
+
+function openApiKeys() {
+  if (!apiKeysModal) return;
+  apiKeysModal.style.display = 'flex';
+  apiKeysModal.querySelector('.api-key-row input')?.focus();
+}
+
+function closeApiKeys() {
+  apiKeysModal.style.display = 'none';
+  apiKeysModal.querySelectorAll('.api-key-row').forEach((r) => r.classList.remove('editing'));
+}
+
+document.querySelectorAll('.open-api-keys').forEach((btn) => btn.addEventListener('click', openApiKeys));
+apiKeysModal?.addEventListener('click', (e) => {
+  if (e.target === apiKeysModal || e.target.closest('#api-keys-close')) closeApiKeys();
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && apiKeysModal?.style.display === 'flex') closeApiKeys();
+});
+
+
+// "3 Dec 2026, 15:56" in the user's own locale; "earlier" for keys saved before timestamps existed
+function formatKeyTime(timeEl) {
+  const iso = timeEl.getAttribute('datetime');
+  timeEl.textContent = iso
+    ? new Date(iso).toLocaleString(undefined, { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })
+    : 'earlier';
+}
+
+// keep the AI drawer in sync with which keys exist
+function setKeyGroup(group, hasKey) {
+  document.querySelectorAll(`[data-key-group="${group}"]`).forEach((el) => { el.dataset.hasKey = hasKey ? '1' : '0'; });
+  refreshProviders();
+  renderAiOutputs();
+}
+
+apiKeysModal?.querySelectorAll('.api-key-row').forEach((row) => {
+  const input = row.querySelector('input');
+  const status = row.querySelector('.api-key-status');
+  const timeEl = row.querySelector('.api-key-time');
+  const saveBtn = row.querySelector('.api-key-save');
+  const deleteBtn = row.querySelector('.api-key-delete');
+
+  formatKeyTime(timeEl);
+
+  function setSaved(saved, iso) {
+    row.classList.toggle('has-key', saved);
+    row.classList.remove('editing');
+    status.textContent = saved ? 'Saved' : 'Not set';
+    status.classList.toggle('ok', saved);
+    timeEl.setAttribute('datetime', iso || '');
+    formatKeyTime(timeEl);
+    input.value = '';
+  }
+
+  row.querySelector('.api-key-replace').addEventListener('click', () => {
+    row.classList.add('editing');
+    input.placeholder = 'Paste the new key';
+    input.focus();
+  });
+  row.querySelector('.api-key-cancel').addEventListener('click', () => {
+    row.classList.remove('editing');
+    input.value = '';
+  });
+
+  const save = () => {
+    const key = input.value.trim();
+    if (!key) { input.focus(); return; }
+    saveBtn.disabled = true;
+    saveBtn.textContent = 'Saving…';
+
+    const body = new FormData();
+    body.append('provider', row.dataset.provider);
+    body.append('key', key);
+
+    fetch('/api-keys/', { method: 'POST', headers: { 'X-CSRFToken': getCookie('csrftoken') }, body })
+      .then((res) => res.json())
+      .then((data) => {
+        if (!data.success) throw new Error(data.error || 'Could not save the key.');
+        setSaved(true, data.saved_at || new Date().toISOString());
+        setKeyGroup(row.dataset.keyGroup, true);
+      })
+      .catch((err) => alert(err.message || 'Could not reach the server.'))
+      .finally(() => { saveBtn.disabled = false; saveBtn.textContent = 'Save'; });
+  };
+  saveBtn.addEventListener('click', save);
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') save(); });
+
+  deleteBtn.addEventListener('click', () => {
+    const name = row.querySelector('.api-key-name').textContent;
+    if (!confirm(`Delete your ${name} API key?\n\nThe AI features for this model will stop working until you add a new key.`)) return;
+    deleteBtn.disabled = true;
+
+    const body = new FormData();
+    body.append('provider', row.dataset.provider);
+
+    fetch('/api-keys/delete/', { method: 'POST', headers: { 'X-CSRFToken': getCookie('csrftoken') }, body })
+      .then((res) => res.json())
+      .then((data) => {
+        if (!data.success) throw new Error(data.error || 'Could not delete the key.');
+        setSaved(false);
+        setKeyGroup(row.dataset.keyGroup, false);
+      })
+      .catch((err) => alert(err.message || 'Could not reach the server.'))
+      .finally(() => { deleteBtn.disabled = false; });
+  });
+});

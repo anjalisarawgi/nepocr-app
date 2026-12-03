@@ -25,4 +25,10 @@ urlpatterns =[
     path('edit-ocr/<int:pk>/', views.edit_ocr, name='edit_ocr'),
     path('summarize/<int:pk>/', views.summarize_transcription, name='summarize_transcription'),
     path('explain/<int:pk>/', views.explain_transcription, name='explain_transcription'),
+    path('batch/create/', views.create_batch, name='create_batch'),
+    path('batch/<int:batch_id>/step/<int:doc_id>/', views.batch_step, name='batch_step'),
+    path('run-ocr-step/<int:pk>/', views.run_ocr_step, name='run_ocr_step'),
+    path('batch/<int:batch_id>/delete/', views.delete_batch, name='delete_batch'),
+    path('api-keys/', views.save_api_keys, name='save_api_keys'),
+    path('api-keys/delete/', views.delete_api_key, name='delete_api_key'),
 ]   

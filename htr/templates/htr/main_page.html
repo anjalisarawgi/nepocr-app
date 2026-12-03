@@ -17,15 +17,30 @@
       <span class="nav-logo">Old Nepali HTR</span>
       <span class="nav-sub">·&nbsp; Manuscript Transcription</span>
     </div>
-    <a href="{% url 'logout' %}" class="btn-logout">Logout</a>
+    <div class="nav-actions">
+      <button type="button" class="nav-btn open-api-keys" title="API keys for the AI features">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="7.5" cy="15.5" r="4.5"/><path d="M10.7 12.3L20 3"/><path d="M16 7l2.5 2.5"/><path d="M18.5 4.5l2 2"/>
+        </svg>
+        API keys
+      </button>
+      <a href="{% url 'logout' %}" class="btn-logout">Logout</a>
+    </div>
   </nav>
 
   <div class="workspace">
 
     <!-- Sidebar -->
-    <aside class="sidebar">
-            <div class="sidebar-head">
-        <span class="sidebar-heading">My documents</span>
+    <aside class="sidebar" data-pane="docs">
+      <div class="sidebar-head">
+        <div class="sidebar-tabs" id="sidebar-tabs" role="tablist">
+          <button type="button" class="sidebar-tab active" data-pane="docs" role="tab" aria-selected="true">
+            Documents <span class="sidebar-count">{{ documents|length }}</span>
+          </button>
+          <button type="button" class="sidebar-tab" data-pane="batches" role="tab" aria-selected="false">
+            Batches <span class="sidebar-count">{{ batches|length }}</span>
+          </button>
+        </div>
         <button type="button" class="sidebar-toggle" id="sidebar-toggle" title="Collapse documents" aria-expanded="true">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
             <rect x="3" y="4" width="18" height="16" rx="2"/>
@@ -34,54 +49,110 @@
           </svg>
         </button>
       </div>
+
+      <!-- Documents tab -->
+      <div class="sidebar-pane" data-pane="docs" role="tabpanel">
+        <div class="doc-list">
+          {% for doc in documents %}
+          <div class="doc-item-wrapper">
+            <a href="{% url 'view_image' doc.id %}"
+               class="doc-item {% if selected_doc.id == doc.id %}active{% endif %}"
+               data-has-backup="{% if doc.original_backup %}true{% else %}false{% endif %}">
+              <svg class="doc-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+                <polyline points="14 2 14 8 20 8"/>
+              </svg>
+              <span class="doc-text">
+                <span class="doc-name">{{ doc.filename }}</span>
+                <span class="doc-updated">{{ doc.uploaded_at|date:"F j, Y" }}</span>
+              </span>
+              <form method="post" action="{% url 'delete_image' doc.id %}" class="delete-form" onsubmit="return confirm('Delete this document?');">
+                {% csrf_token %}
+                <button type="submit" class="doc-delete-btn" title="Delete document">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                    <polyline points="3 6 5 6 21 6"/>
+                    <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>
+                    <path d="M10 11v6"/>
+                    <path d="M14 11v6"/>
+                    <path d="M9 6V4a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v2"/>
+                  </svg>
+                </button>
+              </form>
+            </a>
+          </div>
+          {% empty %}
+          <p class="sidebar-empty">No documents yet.<br>Upload a scanned page to start.</p>
+          {% endfor %}
+        </div>
+      </div>
+
+      <!-- Batches tab -->
+      <div class="sidebar-pane" data-pane="batches" role="tabpanel" hidden>
+        <div class="batch-list">
+          {% for batch in batches %}
+          <div class="batch-group" data-batch-id="{{ batch.id }}" data-batch-name="{{ batch.name }}">
+            <div class="batch-row">
+              <button type="button" class="batch-item" aria-expanded="false" title="{{ batch.name }}">
+                <svg class="batch-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="9 6 15 12 9 18"/>
+                </svg>
+                <svg class="doc-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
+                </svg>
+                <span class="doc-text">
+                  <span class="doc-name">{{ batch.name }}</span>
+                  <span class="doc-updated">{{ batch.doc_count }} document{{ batch.doc_count|pluralize }}</span>
+                </span>
+              </button>
+              <button type="button" class="batch-run-btn" title="Run OCR on this batch" {% if not batch.doc_count %}disabled{% endif %}>
+                <svg viewBox="0 0 24 24" fill="currentColor" stroke="none">
+                  <path d="M7 4.5v15a1 1 0 0 0 1.5.86l12-7.5a1 1 0 0 0 0-1.72l-12-7.5A1 1 0 0 0 7 4.5z"/>
+                </svg>
+              </button>
+              <button type="button" class="batch-delete-btn" title="Delete batch (documents are kept)">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="3 6 5 6 21 6"/>
+                  <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>
+                  <path d="M10 11v6"/>
+                  <path d="M14 11v6"/>
+                  <path d="M9 6V4a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v2"/>
+                </svg>
+              </button>
+            </div>
+
+            <div class="batch-docs">
+              {% for doc in batch.documents.all %}
+              <a href="{% url 'view_image' doc.id %}" class="batch-doc {% if selected_doc.id == doc.id %}active{% endif %}" title="{{ doc.filename }}" data-doc-id="{{ doc.id }}" data-status-label="{{ doc.get_status_display }}">
+                <img class="batch-doc-mini" src="{{ doc.original_image.url }}" alt="" loading="lazy">
+                <span class="doc-text">
+                  <span class="doc-name">{{ doc.filename }}</span>
+                  <span class="doc-updated">{{ doc.get_status_display }}</span>
+                </span>
+              </a>
+              {% empty %}
+              <p class="batch-empty">This batch is empty</p>
+              {% endfor %}
+            </div>
+          </div>
+          {% empty %}
+          <p class="sidebar-empty">No batches yet.<br>Group documents to run OCR on many pages at once.</p>
+          {% endfor %}
+        </div>
+      </div>
       
-      <div class="doc-list">
-        {% for doc in documents %}
-        <!-- show documents name + dats -->
-        <div class="doc-item-wrapper">
-
-          <!-- each document is wrapped in a link {% url 'view_image' doc.id %} which builds a url like: image/4/  -->
-          <a href="{% url 'view_image' doc.id %}" 
-          class="doc-item {% if selected_doc.id == doc.id %}active{% endif %}"
-          data-has-backup="{% if doc.original_backup %}true{% else %}false{% endif %}">
-          <!-- ICON: doc icon -->
-         <svg class="doc-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-           <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
-           <polyline points="14 2 14 8 20 8"/>
-         </svg>
-         <span class="doc-text">
-           <span class="doc-name">{{ doc.filename }}</span>
-           <span class="doc-updated">{{ doc.uploaded_at|date:"F j, Y" }}</span>
-         </span>
-         <form method="post" action="{% url 'delete_image' doc.id %}" class="delete-form" onsubmit="return confirm('Delete this document?');">
+      <form method="post" enctype="multipart/form-data" id="upload-form">
+        <div style="display:none;">
           {% csrf_token %}
-          <button type="submit" class="doc-delete-btn">
-            <!-- ICON: delete icon -->
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-              <polyline points="3 6 5 6 21 6"/>
-              <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>
-              <path d="M10 11v6"/>
-              <path d="M14 11v6"/>
-              <path d="M9 6V4a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v2"/>
-            </svg>
-          </button>
-        </form>
-       </a>
-
-       <!-- go inside for and if the list is empty then shoe this instead:  -->
-      </div>
-        {% empty %}
-        <p class="placeholder-text">No documents uploaded yet</p>
-        {% endfor %}
-      </div>
-
-      <form method = "post" enctype="multipart/form-data" id="upload-form">
-        <div style = "display:none;">
-          {% csrf_token %}
-          {{ form.original_image }}
+          <input type="file" name="original_image" accept="image/*" multiple>
         </div>
       </form>
-      <button class = "btn-upload" type="button" id = "upload-trigger">+ Upload button</button>
+
+      <!-- only the button for the open tab is shown -->
+      <div class="sidebar-actions">
+        <button class="btn-upload" type="button" id="upload-trigger">+ Upload document</button>
+        <button class="btn-new-batch" type="button" id="new-batch-btn" {% if not documents %}disabled title="Upload documents first"{% endif %}>+ New batch</button>
+      </div>
+
     </aside>
     <div class="resize-handle" id = "resize-handle"></div>
 
@@ -93,7 +164,11 @@
       <div class="preview-card" id="preview-card">
         <div id="processing-overlay" class="processing-overlay" style="display:none;">
           <div class="spinner"></div>
-          <span>Processing...</span>
+          <span id="processing-text">Processing...</span>
+          <div class="processing-progress" id="processing-progress" hidden>
+            <div class="processing-bar"><div class="processing-fill" id="processing-fill"></div></div>
+            <span class="processing-count" id="processing-count"></span>
+          </div>
         </div>
         <div class="preview-bar" id="preview-bar" style="display: {% if selected_doc %}flex{% else %}none{% endif %};">
           <span id="preview-filename">{% if selected_doc %}{{ selected_doc.filename }}{% endif %}</span>
@@ -280,29 +355,48 @@
               <div class="accordion-body-inner">
                 <p class="placeholder-text">Select any methods you would like to apply before proceeding, or skip this step entirely (optional).</p>
                 
-                <label class="option-card {% if selected_doc.preprocessing_settings.gaussian %}checked{% endif %}" id = "gaussian-card">
-                  <input type="checkbox" id="gaussian-checkbox" {% if selected_doc.preprocessing_settings.gaussian %}checked{% endif %}>
-                  <span class="checkbox-box">
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
-                  </span>
-                  <span class="option-text">
-                    <span class="option-title">Gaussian normalization</span>
-                    <span class="option-desc">It tries to clean the background texture / noise of the image so that the text becomes more readable. (Recommended) </span>
-                
-                    <div class="slider-row" id="kernel-slider-row" style="display: {% if selected_doc.preprocessing_settings.gaussian %}flex{% else %}none{% endif %};">
-                      <span class="slider-label">Kernel size</span>
-                      <input type="range" id="kernel-slider" min="3" max="401" step="2" value="{{ selected_doc.preprocessing_settings.kernel_size|default:201 }}">
-                      <span class="slider-value" id="kernel-value">{{ selected_doc.preprocessing_settings.kernel_size|default:201 }}</span>
-                    </div>
-                
-                    <div class="slider-row" id="sigma-slider-row" style="display: {% if selected_doc.preprocessing_settings.gaussian %}flex{% else %}none{% endif %};">
-                      <span class="slider-label">Sigma</span>
-                      <input type="range" id="sigma-slider" min="1" max="401" step="1" value="{{ selected_doc.preprocessing_settings.sigma|default:201 }}">
-                      <span class="slider-value" id="sigma-value">{{ selected_doc.preprocessing_settings.sigma|default:201 }}</span>
-                    </div>
-                  </span>
-                </label>
+            <!-- <label class="option-card {% if selected_doc.preprocessing_settings.doc_orient %}checked{% endif %}" id="doc-orient-card">
+              <input type="checkbox" id="doc-orient-checkbox" {% if selected_doc.preprocessing_settings.doc_orient %}checked{% endif %}>
+              <span class="checkbox-box">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+              </span>
+              <span class="option-text">
+                <span class="option-title">Auto-rotate page</span>
+                <span class="option-desc">Detects if the page is sideways or upside down and turns it upright (PaddleOCR).</span>
+              </span>
+            </label> -->
+<!-- 
+            <label class="option-card {% if selected_doc.preprocessing_settings.unwarp %}checked{% endif %}" id="unwarp-card">
+              <input type="checkbox" id="unwarp-checkbox" {% if selected_doc.preprocessing_settings.unwarp %}checked{% endif %}>
+              <span class="checkbox-box">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+              </span>
+              <span class="option-text">
+                <span class="option-title">Flatten curved page</span>
+                <span class="option-desc">Straightens bent or curved pages, e.g. phone photos of bound books (PaddleOCR UVDoc). Not needed for flat scans.</span>
+              </span>
+            </label> -->
 
+            <label class="option-card {% if selected_doc.preprocessing_settings.gaussian %}checked{% endif %}" id="gaussian-card">
+  <input type="checkbox" id="gaussian-checkbox" {% if selected_doc.preprocessing_settings.gaussian %}checked{% endif %}>
+  <span class="checkbox-box">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+  </span>
+  <span class="option-text">
+    <span class="option-title">Gaussian normalization</span>
+    <span class="option-desc">It tries to clean the background texture / noise of the image so that the text becomes more readable. (Recommended)</span>
+    <div class="slider-row" id="kernel-slider-row" style="display: {% if selected_doc.preprocessing_settings.gaussian %}flex{% else %}none{% endif %};">
+      <span class="slider-label">Kernel size</span>
+      <input type="range" id="kernel-slider" min="3" max="401" step="2" value="{{ selected_doc.preprocessing_settings.kernel_size|default:201 }}">
+      <span class="slider-value" id="kernel-value">{{ selected_doc.preprocessing_settings.kernel_size|default:201 }}</span>
+    </div>
+    <div class="slider-row" id="sigma-slider-row" style="display: {% if selected_doc.preprocessing_settings.gaussian %}flex{% else %}none{% endif %};">
+      <span class="slider-label">Sigma</span>
+      <input type="range" id="sigma-slider" min="1" max="401" step="1" value="{{ selected_doc.preprocessing_settings.sigma|default:201 }}">
+      <span class="slider-value" id="sigma-value">{{ selected_doc.preprocessing_settings.sigma|default:201 }}</span>
+    </div>
+  </span>
+</label>
 
                 <label class="option-card {% if selected_doc.preprocessing_settings.sauvola %}checked{% endif %}" id="sauvola-card">
                   <input type="checkbox" id="sauvola-checkbox" {% if selected_doc.preprocessing_settings.sauvola %}checked{% endif %}>
@@ -321,7 +415,7 @@
                 
                     <div class="slider-row" id="k-slider-row" style="display: {% if selected_doc.preprocessing_settings.sauvola %}flex{% else %}none{% endif %};">
                       <span class="slider-label">k</span>
-                      <input type="range" id="k-slider" min="0" max="300 step="1" value="{{ selected_doc.preprocessing_settings.k_slider_value|default:20 }}">
+                      <input type="range" id="k-slider" min="0" max="300" step="1" value="{{ selected_doc.preprocessing_settings.k_slider_value|default:20 }}">
                       <span class="slider-value" id="k-value">{{ selected_doc.preprocessing_settings.k|default:0.2 }}</span>
                     </div>
                   </span>
@@ -511,7 +605,10 @@
                     <!-- LEFT: header + transcription -->
                     <div class="ocr-col">
                       <div class="ocr-results-header">
-                        <span class="ocr-results-title">Model Transcription</span>
+                        <span class="ocr-results-title">
+                          Model Transcription
+                          <span class="noise-badge" id="noise-badge" hidden></span>
+                        </span>
                         <div class="ocr-header-actions">
                           <div class="before-after-toggle" id="text-view-toggle">
                             <button type="button" class="ba-btn" data-view="original">Original</button>
@@ -597,19 +694,26 @@
                           <p class="ai-empty" id="ai-explain-empty"></p>
                         </div>
 
-                        <div class="ai-toolbar">
-                          {% if summary_providers|length > 1 %}
-                          <div class="before-after-toggle" id="summary-provider-toggle">
-                            {% for p in summary_providers %}
-                            <button type="button" class="ba-btn{% if forloop.first %} active{% endif %}" data-provider="{{ p.id }}">{{ p.label }}</button>
-                            {% endfor %}
-                          </div>
-                          {% elif summary_providers %}
-                          <input type="hidden" id="summary-provider-single" value="{{ summary_providers.0.id }}">
-                          {% endif %}
-                          <button type="button" class="ai-summary-btn" id="ai-summary-btn">Summarize</button>
-                          <button type="button" class="ai-summary-btn" id="ai-explain-btn">Explain</button>
-                        </div>
+            <div class="ai-toolbar">
+              {% if summary_providers %}
+              <div class="before-after-toggle" id="summary-provider-toggle">
+                {% for p in summary_providers %}
+                <button type="button" class="ba-btn"
+                        data-provider="{{ p.id }}" data-key-group="{{ p.key_field }}"
+                        data-has-key="{% if p.has_key %}1{% else %}0{% endif %}"
+                        {% if not p.has_key %}hidden{% endif %}>{{ p.label }}</button>
+                {% endfor %}
+              </div>
+              {% endif %}
+
+              <p class="ai-no-keys" id="ai-no-keys" hidden>
+                No API key yet. <button type="button" class="ai-no-keys-link open-api-keys">Add one</button> to use the AI features.
+              </p>
+
+              <button type="button" class="ai-summary-btn" id="ai-summary-btn">Summarize</button>
+              <button type="button" class="ai-summary-btn" id="ai-explain-btn">Explain</button>
+            </div>
+
                       </div>
                     </div>
 
@@ -654,7 +758,176 @@
 </div>
 
 
-  
+
+
+<div id="batch-modal-backdrop" class="info-modal-backdrop" style="display:none;">
+  <div class="info-modal-card batch-modal-card" role="dialog" aria-labelledby="batch-modal-title">
+    <button type="button" class="info-modal-close batch-cancel" title="Close">&times;</button>
+    <h3 class="info-modal-title" id="batch-modal-title">New batch</h3>
+    <p class="batch-run-intro">Group pages together so you can run OCR on all of them at once.</p>
+
+    <!-- step 1 -->
+    <div class="batch-step">
+      <span class="batch-step-num">1</span>
+      <span class="batch-step-title">Choose pages</span>
+      <span class="batch-selected-count" id="batch-selected-count">0 selected</span>
+    </div>
+
+    <div class="batch-toolbar">
+      <label class="batch-select-all">
+        <input type="checkbox" id="batch-select-all">
+        <span>Select all</span>
+      </label>
+      <input type="search" id="batch-search-input" class="batch-input batch-search" placeholder="Search documents" autocomplete="off">
+    </div>
+
+    <div class="batch-doc-list">
+      {% for doc in documents %}
+      <label class="batch-doc-item" data-name="{{ doc.filename|lower }}">
+        <input type="checkbox" class="batch-doc-checkbox" value="{{ doc.id }}">
+        <img class="batch-doc-thumb" src="{{ doc.original_image.url }}" alt="" loading="lazy">
+        <span class="doc-text">
+          <span class="doc-name">{{ doc.filename }}</span>
+          <span class="doc-updated">{{ doc.uploaded_at|date:"F j, Y" }}</span>
+        </span>
+      </label>
+      {% empty %}
+      <p class="placeholder-text">Upload documents first to create a batch.</p>
+      {% endfor %}
+    </div>
+
+    <!-- step 2 -->
+    <div class="batch-step">
+      <span class="batch-step-num">2</span>
+      <label class="batch-step-title" for="batch-name-input">Name the batch</label>
+      <span class="batch-step-hint">leave empty to use the suggested name</span>
+    </div>
+    <input type="text" id="batch-name-input" class="batch-input" maxlength="200" placeholder="e.g. Letters 1820–1830" autocomplete="off">
+
+    <p class="batch-error" id="batch-error" hidden></p>
+
+    <div class="batch-modal-footer">
+      <span class="batch-footer-hint" id="batch-footer-hint"></span>
+      <button type="button" class="btn-batch-cancel batch-cancel">Cancel</button>
+      <button type="button" class="btn-batch-create" id="batch-create-btn" disabled>Create batch</button>
+    </div>
+  </div>
+</div>
+
+
+<div id="batch-run-backdrop" class="info-modal-backdrop" style="display:none;">
+  <div class="info-modal-card batch-modal-card" role="dialog" aria-labelledby="batch-run-title">
+    <button type="button" class="info-modal-close" id="batch-run-close" title="Close">&times;</button>
+    <h3 class="info-modal-title" id="batch-run-title">Run OCR on batch</h3>
+    <p class="batch-run-intro">Each page goes through preprocessing, line detection and HTR. Steps you already did on a page (for example lines you corrected) are kept.</p>
+
+    <div class="batch-run-options" id="batch-run-options">
+
+
+      <div class="batch-field">
+        <span class="batch-field-label">Line detection</span>
+        <div class="before-after-toggle batch-opt-toggle" data-opt="engine">
+          <button type="button" class="ba-btn active" data-value="kraken">Kraken</button>
+          <button type="button" class="ba-btn" data-value="paddle">PaddleOCR</button>
+        </div>
+      </div>
+
+      <div class="batch-field">
+        <span class="batch-field-label">Pages that already have lines</span>
+        <div class="before-after-toggle batch-opt-toggle" data-opt="lines">
+          <button type="button" class="ba-btn active" data-value="keep">Keep my lines</button>
+          <button type="button" class="ba-btn" data-value="redetect">Detect again</button>
+        </div>
+        <p class="batch-warn" id="batch-redetect-warn" hidden>Lines you corrected by hand will be replaced.</p>
+      </div>
+
+      <div class="batch-field">
+        <span class="batch-field-label">Pages already transcribed</span>
+        <div class="before-after-toggle batch-opt-toggle" data-opt="ocr">
+          <button type="button" class="ba-btn active" data-value="skip">Skip if up to date</button>
+          <button type="button" class="ba-btn" data-value="redo">Transcribe again</button>
+        </div>
+        <p class="batch-warn" id="batch-redo-warn" hidden>Edits you made to those transcriptions will be replaced.</p>
+      </div>
+
+      <div class="batch-toolbar">
+        <label class="batch-select-all">
+          <input type="checkbox" id="batch-run-select-all" checked>
+          <span>Select all</span>
+        </label>
+        <span class="batch-selected-count" id="batch-run-count"></span>
+      </div>
+    </div>
+
+    <div class="batch-progress" id="batch-progress" hidden>
+      <div class="batch-progress-row">
+        <span class="batch-progress-label">Pages</span>
+        <div class="batch-progress-bar"><div class="batch-progress-fill" id="batch-progress-fill"></div></div>
+        <span class="batch-progress-text" id="batch-progress-text">0 / 0</span>
+      </div>
+
+      <div class="batch-current" id="batch-current" hidden>
+        <span class="batch-current-name" id="batch-current-name"></span>
+        <ol class="batch-steps" id="batch-steps">
+          <li data-step="prepare">Preprocessing</li>
+          <li data-step="segment">Line detection</li>
+          <li data-step="ocr">OCR</li>
+        </ol>
+        <div class="batch-progress-row">
+          <span class="batch-progress-label">Lines</span>
+          <div class="batch-progress-bar thin"><div class="batch-progress-fill" id="batch-lines-fill"></div></div>
+          <span class="batch-progress-text" id="batch-lines-text">–</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="batch-doc-list" id="batch-run-list"></div>
+
+    <div class="batch-modal-footer">
+      <button type="button" class="btn-batch-cancel" id="batch-run-cancel">Cancel</button>
+      <button type="button" class="btn-batch-create" id="batch-run-start">Start OCR</button>
+    </div>
+  </div>
+</div>
+
+<div id="api-keys-backdrop" class="info-modal-backdrop" style="display:none;">
+  <div class="info-modal-card api-keys-card" role="dialog" aria-labelledby="api-keys-title">
+    <button type="button" class="info-modal-close" id="api-keys-close" title="Close">&times;</button>
+    <h3 class="info-modal-title" id="api-keys-title">API keys</h3>
+    <p class="api-keys-intro">Used for the AI summary and line-by-line reading. Saved keys are not shown again here. Paste a new one to replace it.</p>
+
+
+
+        {% for r in api_key_rows %}
+    <div class="api-key-row{% if r.has_key %} has-key{% endif %}" data-provider="{{ r.provider }}" data-key-group="{{ r.field }}">
+      <div class="api-key-head">
+        <span class="api-key-name">{{ r.label }}</span>
+        <span class="api-key-status{% if r.has_key %} ok{% endif %}">{% if r.has_key %}Saved{% else %}Not set{% endif %}</span>
+      </div>
+
+      <div class="api-key-saved">
+        <span class="api-key-meta">
+          Added <time class="api-key-time" datetime="{% if r.updated %}{{ r.updated|date:'c' }}{% endif %}"></time>
+        </span>
+        <div class="api-key-actions">
+          <button type="button" class="api-key-btn api-key-replace">Replace</button>
+          <button type="button" class="api-key-btn api-key-delete">Delete</button>
+        </div>
+      </div>
+
+      <div class="api-key-input-row">
+        <input type="password" autocomplete="off" placeholder="Paste your key">
+        <button type="button" class="api-key-btn primary api-key-save">Save</button>
+        <button type="button" class="api-key-btn api-key-cancel">Cancel</button>
+      </div>
+    </div>
+    {% endfor %}
+    
+  </div>
+</div>
+
+
+
   <script>
     let currentDocId = {% if selected_doc %}{{ selected_doc.id }}{% else %}null{% endif %};
     let lockedImageUrl = {% if selected_doc.locked_image %}"{{ selected_doc.locked_image.url }}"{% else %}null{% endif %};

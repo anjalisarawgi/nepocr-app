@@ -14,6 +14,8 @@ Write a 4 to 6 sentence summary including:
 Strict Rules to Prevent Hallucination:
 - Rely strictly on the text provided. If details are ambiguous or unclear due to HTR noise, explicitly state that in the summary.
 - Return ONLY the final summary text (no conversational preamble or intro/outro text).
+
+In the end, give a rating of how much HTR noise is there indicating its reliability. Also mention a rating numeric on the scale of 1-10, 10 being the most noisy.
 """
 
 
